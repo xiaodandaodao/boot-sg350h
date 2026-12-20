@@ -1,0 +1,1880 @@
+From 0517954893184ab7922dbcddfc70efb1917086c8 Mon Sep 17 00:00:00 2001
+From: xiaodandaodao <xiaodandaodao@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:07:40 +0800
+Subject: [PATCH 2/2] zte: sg350h stage-2 zxboot hook and recovery slot
+ installer
+
+Patch stock zxboot via U-Boot cave blob to track bootmeta, trigger recovery on RESET/failed boots and inject sg350h.recovery=1. Shrink ubi to 179M, repurpose kernel0 as recovery slot, add boot-ok counter clear and initramfs installer. Offline verified with Unicorn; not yet built or tested on hardware.
+---
+ docs/sg350h-recovery.md                       | 448 ++++++++++++------
+ .../boot/dts/zte/zx279133-star-sg350h.dts     |  40 +-
+ target/linux/zte/sg350h-recovery/README.md    |  28 +-
+ .../zte/sg350h-recovery/build-zxboot-patch.sh |  27 ++
+ .../linux/zte/sg350h-recovery/zxboot_patch.py | 357 ++++++++++++--
+ .../linux/zte/sg350h-recovery/zxboot_stage2.S | 262 ++++++++++
+ .../zte/sg350h-recovery/zxboot_stage2.bin     | Bin 0 -> 832 bytes
+ .../zte/sg350h-recovery/zxboot_stage2.json    |  19 +
+ .../base-files/etc/init.d/sg350h-boot-ok      |  22 +
+ .../share/sg350h-recovery/bootmeta-clear.bin  | Bin 0 -> 2048 bytes
+ .../usr/share/sg350h-recovery/common.sh       |  62 ++-
+ .../usr/share/sg350h-recovery/flash.sh        |   9 +-
+ .../usr/share/sg350h-recovery/install.sh      | 188 ++++++++
+ 13 files changed, 1230 insertions(+), 232 deletions(-)
+ create mode 100755 target/linux/zte/sg350h-recovery/build-zxboot-patch.sh
+ create mode 100644 target/linux/zte/sg350h-recovery/zxboot_stage2.S
+ create mode 100644 target/linux/zte/sg350h-recovery/zxboot_stage2.bin
+ create mode 100644 target/linux/zte/sg350h-recovery/zxboot_stage2.json
+ create mode 100755 target/linux/zte/zx279133/base-files/etc/init.d/sg350h-boot-ok
+ create mode 100644 target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/bootmeta-clear.bin
+ create mode 100755 target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/install.sh
+
+diff --git a/docs/sg350h-recovery.md b/docs/sg350h-recovery.md
+index 4b8be4a1..208c1a3b 100644
+--- a/docs/sg350h-recovery.md
++++ b/docs/sg350h-recovery.md
+@@ -1,15 +1,21 @@
+ # SG350H Web 恢复框架（zxboot 极简补丁 + kernel0 initramfs 恢复槽）
+ 
+-状态：**阶段一 · 框架骨架已落地（未构建、未上机、未推送）**
++状态：**阶段二代码与离线验证已完成（未构建固件、未刷写、未上机、未推送）**
+ 分支：`sg350h-recovery`（基于 `next`）
+ 
+ 目标：在 SG350H（ZX279133 / ZWRT）上实现类似第三方 U-Boot 的「系统损坏也能进 Web 刷机」能力，
+ 同时尽量不动原厂 zxboot 的核心引导逻辑：
+ 
+-- **原厂 zxboot** 只做极简补丁：上电触发条件命中时改从 `kernel0`（恢复槽，纯 FIT kernel+initramfs）启动，
++- **原厂 zxboot** 只做极小补丁：复用 U-Boot 镜像内部空闲 cave 放入约 0.8 KiB 注入代码，
++  改两条指令做 hook，实现 bootmeta 计数 + RESET 键触发 + 向 bootargs 注入恢复标记；
+   正常启动仍走 `kernel1` + UBI，不引入 mainline U-Boot。
+-- **恢复 Linux（initramfs）** 内完成一切重活：LAN 192.168.1.1 + DHCP、静态 Web 页面、
++- **恢复 Linux（initramfs）** 内完成重活：LAN 192.168.1.1 + DHCP、静态 Web 页面、
+   上传 `sysupgrade.bin`、SHA-256 校验、校验镜像并刷写 `kernel1 + UBI`、清引导计数、重启。
++- **分区调整**：把原 `ubiconcat0`（32 MiB，原厂 kernel0）改成独立 `recovery` 分区作为恢复槽；
++  共享 `ubi` 只保留 `ubiconcat1` 179 MiB；`boot` 去掉只读以便写 bootmeta。
++
++> **用户约束**：在用户明确允许之前，禁止在真实路由器上刷写、串口实测或运行安装脚本。
++> 本文所有验证均为离线验证。
+ 
+ ---
+ 
+@@ -17,17 +23,23 @@
+ 
+ ```
+ 上电
+-  │  zxboot（打过极简补丁）
+-  ├─ 触发条件命中？ ── 否 ──► 正常路径：kernel1 (FIT) + UBI (179 MiB) → ZWRT
+-  │        │
+-  │       是（RESET 键 / bootmeta 失败计数超限 / kernel1 无效）
+-  │        ▼
+-  └─► kernel0 恢复槽（32 MiB，纯 FIT kernel+initramfs）
++  │  zxboot（stage-2 补丁）
++  ├─ 读 bootmeta（NAND boot 分区 offset 0x160000，块 11，64 字节）并校验 CRC
++  ├─ 检查 RESET 键（gpio0.0 active low，约 200 ms 去抖）
++  ├─ 判定：w20 = 0 选 kernel0/recovery，w20 = 1 选 kernel1/normal
++  │     ├─ bootmeta 无效 → 初始化 tries=1/max=3/flags=0/seq=1 写回，选 normal
++  │     ├─ RESET 键按下 → 若 meta 有效则 tries=0/flags=0/seq++ 写回，选 recovery
++  │     ├─ flags & 3 或 tries >= max_tries → tries=0/flags=0/seq++ 写回，选 recovery
++  │     └─ 否则 → tries++/seq++ 写回，选 normal
++  ├─ 原厂槽指针校验：所选槽无效会自动切另一槽并打印 switch to kernel%d
++  ├─ 若最终 w20 == 0：向 bootargs 追加 " sg350h.recovery=1 "
++  └─ 引导所选槽：normal = kernel1 (FIT) + UBI 179 MiB → ZWRT
++                 recovery = kernel0 纯 FIT kernel+initramfs（32 MiB 槽）
+              │
+              ▼
+       恢复 Linux (initramfs, / is rootfs)
+              ├─ /etc/init.d/sg350h-recovery 检测 board=star,sg350h 且为 initramfs
+-             ├─ br-lan = lan1+lan2 (fallback 时桥接 lan1..lan4) 192.168.1.1/24
++             ├─ br-lan = lan1+lan2（fallback 桥接 lan1..lan4）192.168.1.1/24
+              ├─ dnsmasq：DHCP 100–249
+              ├─ uhttpd：0.0.0.0:80 → /www/recovery（CGI /cgi-bin/recovery）
+              │
+@@ -35,194 +47,320 @@
+              ├─ 上传 sysupgrade.bin（/tmp/sg350h-recovery/upload.bin，≤64 MiB）
+              ├─ 服务端 sha256sum，前端展示
+              ├─ 点「开始刷写」→ 后台 flash.sh → sysupgrade -n <img>
+-             │     └─ platform.sh：校验 tar/board/kernel slot → 擦写 kernel1 + UBI
+-             └─ 成功后 sync → reboot → zxboot 正常槽启动新固件
++             │     ├─ platform.sh：校验 tar/board/kernel slot → 擦写 kernel1 + UBI 179 MiB
++             │     └─ 成功后 sg350h_bootmeta_clear() 清 tries → sync → reboot
++             └─ 重启后 patched zxboot 正常槽启动新固件；30 s 后 sg350h-boot-ok 再清一次
+ ```
+ 
+-失败/兜底：
+-
+-- 恢复槽本身若损坏：设备仍可用原厂 U-Boot 的 `tftpboot` + `bootm`（串口 TTL）刷回或直接在 RAM 启动 initramfs。
+-- 正常槽刷写失败：`sysupgrade` 返回非 0 时恢复环境**不重启**，日志留在 Web 页面，可重新上传再刷。
+-
+----
+-
+-## 2. 分区与 boot 区布局
++正常系统启动流程：
+ 
+-### 2.1 NAND 主分区（现状，阶段二改 DTS 后再缩 UBI）
++- `/etc/init.d/sg350h-recovery`：检测到 `/` 不是 `rootfs/tmpfs` 且 cmdline 无 `sg350h.recovery=1`，
++  立即返回，不启动 dnsmasq/uhttpd，不接管网络。
++- `/etc/init.d/sg350h-boot-ok`（阶段二新增）：仅正常启动时，在后台等待 30 秒后调用
++  `sg350h_bootmeta_clear()`，把 bootmeta 的 tries 清零；避免启动早期崩溃被误记成功。
+ 
+-| 区域 | 偏移/大小 | 现用途 | 恢复框架用途 |
+-|---|---|---|---|
+-| boot | 0x0 / 2 MiB | ZXIC BootROM 头 + U-Boot 2021.01（SGUV2.0.0B07）+ env | 补丁 zxboot + bootmeta |
+-| kernel0 | 0x200000 / 32 MiB | `ubiconcat0`（UBI 一部分） | **恢复槽**：纯 FIT 槽镜像（kernel+initramfs） |
+-| kernel1 | 0x2200000 / 32 MiB | ZWRT 正常固件 kernel 槽 | 不变（sysupgrade 写入） |
+-| UBI | 现 `ubiconcat0+ubiconcat1` = 211 MiB | rootfs 9.2 MiB + rootfs_data 190.7 MiB | 阶段二缩为 `ubiconcat1` 179 MiB（rootfs_data ≈158 MiB，仍充足） |
++失败/兜底：
+ 
+-现有 ZWRT Release 的 `zwrt-zte-zx279133-star_sg350h-initramfs.itb` 约 15.6 MiB（最新构建 16,344,596 B），
+-实测用 `build-recovery-slot.sh` 打包后恢复槽镜像 16,345,088 B（纯 FIT、rootfs_size=0），
+-kernel0 扣除 4 个坏块预留（512 KiB）后可用 31.5 MiB，放得下。
++- 恢复槽本身若损坏：原厂 BTL/U-Boot 串口仍可用 `tftpboot` + `bootm` 在 RAM 启动 initramfs 修复，
++  或通过 BTL xmodem 恢复 boot 分区。
++- kernel1 槽头/FIT 无效：原厂已有槽校验会自动切另一个槽；若 kernel0 恢复槽有效则进入恢复系统。
++- 正常槽反复启动失败（tries 达 3 次）：自动切 kernel0 进 Web 恢复。
++- 恢复环境刷写失败：`sysupgrade` 返回非 0 时**不重启**，日志显示在 Web 页面，可重试。
+ 
+-### 2.2 boot 分区（2 MiB，128 KiB 擦除块）
++---
+ 
+-| 范围 | 块 | 状态 | 规划 |
+-|---|---|---|---|
+-| 0x000000–0x0d1630 | 0–6 | BootROM 头 + U-Boot（只读边界） | 不整体重写；补丁字节/代码放独立空闲块 |
+-| 0x0d1630–0x0e0000 | 6 尾部 | 空闲（与 U-Boot 尾部同块，不可单独擦写） | 不使用 |
+-| 0x0e0000–0x100000 | 7 | 全 0xFF | **patch-code 块**：注入的 zxboot 扩展代码 |
+-| 0x100000–0x160000 | 8–10 | 全 0xFF | 预留（未来双 bootmeta 备份等） |
+-| 0x160000–0x180000 | 11 | 全 0xFF | **bootmeta 块** |
+-| 0x180000–0x1a0000 | 12 | U-Boot env（自定义 CRC） | 不动（`fw_setenv` 不可用） |
+-| 0x1a0000–0x200000 | 13–15 | 全 0x00 | 预留 |
++## 2. 分区布局（阶段二 DTS 生效后）
+ 
+-### 2.3 bootmeta 结构（块 11，偏移 0x160000，128 KiB）
++`target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts`（并行 NAND 与 SPI-NAND 两套分区同步修改）：
+ 
+-小端，前 32 字节有效，其余 0xFF 填充：
++| MTD | 偏移/大小 | 阶段二后用途 |
++|---|---|---|
++| boot | 0x000000 / 2 MiB | ZXIC BootROM 头 + BTL + U-Boot 2021.01（补丁后版本串 `SGUV2.0.0B08`）+ env + bootmeta；去掉 `read-only` |
++| recovery（原 kernel0/ubiconcat0） | 0x200000 / 32 MiB | **恢复槽**：纯 FIT kernel+initramfs（`recovery-kernel0.bin` ≤ 31.5 MiB） |
++| kernel1 | 0x2200000 / 32 MiB | ZWRT 正常固件 pure-FIT kernel（sysupgrade 写入） |
++| others | 0x4200000 / 6 MiB | 原厂只读元数据（含 BootImageNum / ZXICVID） |
++| parameter tags | 0x4800000 / 4 MiB | 原厂只读参数 |
++| ubiconcat1 | 0x4c00000 / 179 MiB (0x0b300000) | 唯一 UBI 物理载体；经单设备 `mtd-concat` 暴露为虚拟 `ubi` |
++| GN25L95_datas | 0xff00000 / 1 MiB | 原厂只读数据 |
++| ubi（虚拟） | 179 MiB | dynamic `ubi0:rootfs` SquashFS + `ubi0:rootfs_data` UBIFS overlay |
++
++说明：
++
++- `ubi-concat` / `ubi-concat-spi` 的 `devices` 只保留 `<&ubiconcat1>` / `<&spi_ubiconcat1>`，
++  `partition@0` reg 由 `0x0d300000` 改为 `0x0b300000`；节点 label 仍为 `ubi`。
++- `mtd_of_concat_probe()` 当前实现只要求 `count > 0`，且 `mtd_concat_create()` 支持 1 个子设备
++  （master 上不要求 `num_devs >= 2`）；ECC 元数据传播循环 `for (i = 1; ...)` 在 1 设备时直接跳过，
++  不影响功能。无需再改 `264-mtd-of-concat-driver.patch`。
++- 现有代码没有其他硬编码 `ubiconcat0` / `0x0d300000` 的依赖；`pon-onus.mk` 的
++  `Device/star_sg350h`（`KERNEL_SIZE := 32256k`，kernel1 32 MiB 扣 4 坏块）不变。
++- **UBI 缩小影响**：kernel1 上限仍为 31.5 MiB，rootfs squashfs 上限约 168 MiB（当前 9.6 MB），
++  不影响 sysupgrade 镜像上限；但 overlay（rootfs_data）由约 190.7 MiB（1575 LEB）降到约 158–160 MiB
++  （按 179 MiB = 1432 PEB，扣除 rootfs 76 LEB 与 UBI 内部保留约 34 PEB 估算），仍充足。
++
++### 2.1 首次迁移到 179 MiB UBI（重要）
++
++旧固件的 `ubi` 是 211 MiB（`ubiconcat0 + ubiconcat1`），UBI 卷表/rootfs 位于 `ubiconcat0` 起点的 PEB；
++新 DTS 只暴露 `ubiconcat1` 179 MiB，且 kernel0 被恢复槽占用。**不能从旧 211 MiB 系统直接
++`sysupgrade` 到新布局后重启**（新内核会找不到旧 UBI 卷表导致根文件系统无法挂载）。
++
++首次迁移必须在 **RAM initramfs**（新固件构建出的 `initramfs.itb`）里进行：
++
++1. 先备份配置：`sysupgrade -b /tmp/backup.tar.gz`（或提前在正常系统备份）。
++2. 串口/原厂 U-Boot 用 TFTP 将**新构建的** `zwrt-zte-zx279133-star_sg350h-initramfs.itb`
++   加载到内存并 `bootm`（不写 NAND）；确认进入 initramfs shell（此时运行的是新 DTS：179 MiB UBI）。
++3. 在 initramfs 中执行安装脚本（仅在拿到用户许可后实机做）：
++
++   ```sh
++   sh /usr/share/sg350h-recovery/install.sh \
++       --recovery /tmp/zwrt-zte-zx279133-star_sg350h-recovery-kernel0.bin \
++       --boot /tmp/SG350H-boot-mtd0-stage2-patched-20261220.bin
++   ```
++
++   脚本只在 initramfs 下允许 `--boot`：
++   - 校验 recovery 槽镜像（`zte_onu_check_kernel_slot`）；
++   - 擦写 `recovery` 分区（kernel0）；
++   - 校验 boot 镜像（2 MiB、ZXIC 魔数、`SGUV2.0.0B08`、cave 标记）；
++   - **只擦写 boot 擦除块 1/3/6**（块 0 BootROM+BTL 保持原样），不清除其他块；
++   - 写 block 11 清零 bootmeta（tries=0/flags=0/valid CRC，2048 B 页镜像）。
++
++4. 仍在该 initramfs 中执行：
++
++   ```sh
++   sysupgrade -n /tmp/zwrt-zte-zx279133-star_sg350h-sysupgrade.bin
++   ```
++
++   当前 DTS 的 `ubi` 是 179 MiB，sysupgrade 会写 kernel1 + 重建 179 MiB UBI，然后重启。
++5. 重启由 patched zxboot 进入新正常固件；之后按需恢复配置备份（`sysupgrade -r` 或手工）。
++
++> 备选（无需串口 TFTP）：先发布一版把 `kernel1` 打成 initramfs pure-FIT 的过渡固件，
++> 从旧系统 `sysupgrade` 后由 initramfs RAM 启动，再执行上面的 install + sysupgrade 两步。
++> 该过渡固件当前未构建；首次建议直接用 TFTP 启动新 initramfs。
++
++### 2.2 boot 分区布局（2 MiB，128 KiB 擦除块）
++
++| 文件偏移 | 擦除块 | 状态/用途 |
++|---|---|---|
++| 0x000000–0x009c80 | 0 | ZXIC BootROM 头 + 第一阶段 BTL（串口 CLI `BTL#`、xmodem 恢复，约 0x9480 载荷） |
++| 0x009c80–0x020000 | 0 | 零填充 |
++| 0x020000–0x0d1630 | 1–6 | U-Boot proper（入口 0x20028，text 0x20800）；**不是独立可执行块布局** |
++| **0x020200–0x020800** | 1 | **阶段二注入 cave**（原全 0xFF 填充；可用 0x600 字节，现用 0x340 = 832 字节） |
++| 0x0620dc | 3 | hook 点 1：原 `ldr x22,[x29,#0x90]` → `BL 0x88020200`（slot hook） |
++| 0x0624b4 | 3 | hook 点 2：原 `add x1,x29,#0x100` → `BL hook_bootargs`（VA 见 map） |
++| 0x0d1600–0x0d160c | 6 | 版本串 `SGUV2.0.0B07` → `SGUV2.0.0B08`（补丁/校验标记） |
++| 0x0d1630–0x0e0000 | 6 | U-Boot 尾部空闲；不单独使用 |
++| 0x0e0000–0x100000 | 7 | 全 0xFF；**阶段一原计划放 patch-code，但实测不可映射为 CPU 可执行地址，阶段二不再使用** |
++| 0x100000–0x160000 | 8–10 | 全 0xFF 预留 |
++| 0x160000–0x180000 | 11 | **bootmeta 块**（小端结构前 32 字节，其余 0xFF） |
++| 0x180000–0x1a0000 | 12 | U-Boot env（`mtdids`/`mtdparts` 等，自定义 CRC；绝不修改） |
++| 0x1a0000–0x200000 | 13–15 | 全 0x00 预留 |
++
++U-Boot 自身 `mtdparts`（env 中可见）包含 `boot 2048k@0x0`、`kernel0 32768k@0x200000`、
++`kernel1 32768k@0x2200000`、`others 6144k@0x4200000` 等；因此注入代码可通过
++`mtd read boot <addr> 0x160000 0x40`、`mtd erase boot 0x160000 0x20000` 访问块 11。
++
++阶段二补丁**只改块 1、3、6**，不重写块 0（BootROM 头 + BTL）和其它未变块；`install.sh` 也按块跳过写入。
++
++### 2.3 bootmeta 结构（块 11，偏移 0x160000，128 KiB 擦除块 / 2048 B 页写入）
++
++小端，前 32 字节有效，其余擦除后保持 0xFF：
+ 
+ | 偏移 | 类型 | 字段 | 说明 |
+ |---|---|---|---|
+-| 0x00 | char[4] | magic | `SGRC` |
++| 0x00 | char[4] | magic | `SGRC`（u32 LE 0x43524753） |
+ | 0x04 | u16 | version | 1 |
+-| 0x06 | u16 | max_tries | 正常槽最大连续尝试次数，默认 3 |
+-| 0x08 | u32 | tries | zxboot 每次准备启动正常槽前 +1；正常系统启动完成后清零 |
+-| 0x0c | u32 | flags | bit0 `FORCE_RECOVERY`：强制下一次进入恢复槽；bit1 `RECOVERY_REQUEST`：一次性恢复请求 |
+-| 0x10 | u32 | seq | 每次更新 +1（防磨损/调试用） |
++| 0x06 | u16 | max_tries | 允许范围 1..10，默认 3 |
++| 0x08 | u32 | tries | zxboot 每次选 normal 前 +1；正常启动完成 / 恢复刷写成功后清 0 |
++| 0x0c | u32 | flags | bit0 `FORCE_RECOVERY`、bit1 `RECOVERY_REQUEST`；任一置位则下次进恢复 |
++| 0x10 | u32 | seq | 每次更新 +1（调试/磨损参考） |
+ | 0x14 | 8 B | reserved | 0 |
+-| 0x1c | u32 | crc32 | 覆盖 0x00–0x1b 的 CRC32（IEEE，与 `binascii.crc32` 一致） |
+-
+-判定逻辑（阶段二写入 zxboot 补丁与正常系统启动脚本）：
+-
+-1. zxboot 读块 11：magic/CRC 无效 → 当作「无 bootmeta」，按 tries=0 处理，正常启动。
+-2. `flags & FORCE_RECOVERY` → 清标志后启动恢复槽（kernel0）。
+-3. `tries >= max_tries` → 启动恢复槽，并把 tries 归零。
+-4. 否则启动正常槽（kernel1）：先 `tries+1` 写回 bootmeta（擦除块 11 + 写回）。
+-5. 正常 ZWRT 启动完成后（阶段二新增 `/etc/init.d/sg350h-boot-ok`）把 tries 清零。
+-6. kernel1 槽头/FIT 无效 → 复用原厂已有「switch to kernel%d」回退逻辑切到恢复槽。
++| 0x1c | u32 | crc32 | 覆盖 0x00–0x1b 的 CRC32（IEEE，与 U-Boot `crc32(0,buf,0x1c)` / Python `binascii.crc32` 一致） |
++
++阶段二 zxboot 注入逻辑（与 `zxboot_stage2.S` 一致）：
++
++1. `mtd read boot 0x160000 0x40`；读失败 / magic 非 `SGRC` / version≠1 / max_tries∉[1,10] / CRC 错 → 视为无效。
++2. 检测 RESET 键（见下）得 `reset=0/1`。
++3. 若 `reset=1`：若 meta 有效则 `tries=0, flags=0, seq++`、重算 CRC 并写回；选 recovery；若无效则直接 recovery（不写）。
++4. 否则若 meta 有效：
++   - `flags & 3 != 0` → `tries=0, flags=0, seq++` 写回，选 recovery；
++   - `tries >= max_tries` → 同上选 recovery；
++   - 否则 `tries++, seq++` 写回，选 normal。
++5. 否则（meta 无效且未按 RESET）：按 magic/version/max_tries=3/tries=1/flags=0/seq=1 初始化、计算 CRC 写回，选 normal。
++6. 写回流程：栈上 2048 B 缓冲 `memset 0xFF` + 拷贝 32 字节 bootmeta → 执行
++   `mtd erase boot 0x160000 0x20000` → 仅当 erase 返回 0 时 `mtd write boot 0x160000 0x800 <buf>`。
++   擦写失败按非致命处理，继续原引导流程（bootmeta 无效只退化为不计数，不阻断启动）。
++7. 最终 `w20 = recovery ? 0 : 1`，并等价恢复原指令 `x22 = [x29, #0x90]` 后返回。
++
++正常系统侧清零：
++
++- 静态镜像 `target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/bootmeta-clear.bin`
++  （2048 B，tries=0/max=3/flags=0/seq=0，CRC 0xc9a79934）。
++- `common.sh` 的 `sg350h_bootmeta_clear()`：按 `/sys/class/mtd/*/name == boot` 找到 boot MTD，
++  `flash_erase <dev> 0x160000 1`（只擦 1 个擦除块，不碰 block 12 env），再
++  `nandwrite -p -s 0x160000 <dev> bootmeta-clear.bin`，失败返回非 0。
++- 调用点：恢复 `flash.sh`（sysupgrade 成功后、reboot 前）和正常系统 `/etc/init.d/sg350h-boot-ok`
++  （启动 30 s 后后台执行，仅非 initramfs 的 SG350H）。
++- 已知代价：正常启动每次有 2 次 block 11 擦写（zxboot 计数 + boot-ok 清零），后续可优化为仅在
++  tries 非 0 时写或合并计数策略。
+ 
+ ---
+ 
+-## 3. zxboot 补丁（阶段二实现，工具先落骨架）
+-
+-现有 dump 关键事实（详见 `mtd0-boot.bin`）：
+-
+-- U-Boot 2021.01，版本串 `SGUV2.0.0B07`（文件偏移 0xd1600，12 字节；镜像长度字段在 0xd1624 = 0x000d1630），
+-  U-Boot 运行 VA 基址 `0x88000000`（文件偏移 = VA − 0x88000000）。
+-- `zxboot` 主流程位于 VA `0x88062000–0x880626b4`（文件偏移 0x62000），与 DK840N zxboot 同源：
+-  - 双槽循环、槽头 16 字节魔数 `99999999 44444444 55555555 aaaaaaaa`、header CRC、FIT 解析；
+-  - 已有「主槽无效自动切另一槽」逻辑（`switch to kernel%d`）；
+-  - 字符串 `find kernel%d flash entry is 0x%x`、`bootm 0x%x%s`、`search kernel%d image failed` 等；
+-  - 原厂行为：扫描 kernel0，发现 `UBI#` 跳过并引导 kernel1（DTS 注释已确认）。
+-- **关键点**：恢复槽占 kernel0 后必须让 zxboot 正常时优先选 kernel1、触发时才选 kernel0，
+-  同时保持既有槽校验与 bootargs/rootfs 拼接逻辑。原厂按什么顺序选槽需在阶段二反汇编确认后定点打补丁。
+-- 触发源：
+-  - **RESET 键**：gpio0 pin0，active low（DTS `reset` / KEY_RESTART）；上电检测低电平（加简单去抖）→ 恢复槽。
+-  - **bootmeta**：见 2.3。
+-  - **kernel1 无效**：复用原厂切槽逻辑。
+-- 恢复启动时向 bootargs 注入 `sg350h.recovery=1`（本框架 `common.sh` 同时支持 rootfs 挂载类型兜底判断）。
+-  注意原厂 zxboot 拼接的 `root=`/`ubi.mtd=` 参数对 initramfs 启动通常无害（initramfs 自带 init），阶段二串口验证。
+-- 引导放行验证：BootROM 有 RSA2048 头，非安全启动机可能跳过验签，但**必须先用 1 字节补丁 + 串口实测**确认，
+-  严禁直接在真实设备上刷未验证补丁镜像；保持原始 `SG350H-boot-mtd0-20261220.bin` 备份。
+-
+-阶段二需要交付的二进制补丁点（待反汇编补齐具体指令）：
+-
+-1. `zxboot` 入口钩子 → 读 bootmeta、检查 RESET 键、决定槽位（0=恢复 / 1=正常）。
+-2. 正常槽启动前 `tries+1` 写回 bootmeta（ZXIC NAND 擦写 API，块 11）。
+-3. 恢复槽启动时清 FORCE 标志、不改正常槽; 启动参数追加 `sg350h.recovery=1`。
+-4. 注入代码放块 7（0x0e0000），通过分支到固定 RAM 地址的 trampoline 或覆盖函数尾部跳转接入，保持原镜像长度字段不变。
++## 3. zxboot 阶段二补丁细节
+ 
+----
++### 3.1 注入代码与构建
+ 
+-## 4. 恢复槽镜像
++- 源码：`target/linux/zte/sg350h-recovery/zxboot_stage2.S`
++- 构建：`target/linux/zte/sg350h-recovery/build-zxboot-patch.sh`（需要 AArch64-capable clang），
++  调用 `zxboot_patch.py build-blob` 解析 ELF `.text` 与重定位，生成：
++  - `zxboot_stage2.bin`（832 字节 / 0x340，位于 cave `0x20200..0x20800`）
++  - `zxboot_stage2.json`（符号偏移：`hook_slot=+0x0`，`hook_bootargs=+0x28c`）
++- 注入代码只用 PC 相对 BL/ADR、栈和硬件 MMIO 常量，不含绝对 RAM 地址；随 U-Boot 加载/重定位一起移动仍正确。
++- 字符串放在代码后同一 cave 内（`"boot"`、`"mtd erase boot 0x160000 0x20000"`、
++  `" sg350h.recovery=1 "`、日志格式串）。
+ 
+-- 输入：ZWRT 构建产物 `zwrt-zte-zx279133-star_sg350h-initramfs.itb`（`CONFIG_TARGET_ROOTFS_INITRAMFS=y`，CI 已开启）。
+-- 打包：`target/linux/zte/sg350h-recovery/build-recovery-slot.sh <initramfs.itb> <out.bin> [version]`
+-  → 调 `target/linux/zte/mkfw/zte-onu-mkfw.py`，**不带 `-r`**（纯 FIT 槽，rootfs_size=0），
+-  `--slot-size 0x2000000 --spare-blocks 4`，产出 0x1e0 厂商头 + FIT 的 kernel0 槽镜像。
+-- CI（`.github/workflows/zwrt-build-sg350h.yml`）已新增一步，构建完成后自动在 `out/` 生成
+-  `zwrt-zte-zx279133-star_sg350h-recovery-kernel0.bin` 并随 Release 发布。
++### 3.2 已确认 U-Boot 辅助函数（线性分析坐标 VA base 0x88000000，文件偏移 = VA−base）
++
++| 函数 | VA | 用途/签名 |
++|---|---|---|
++| `mtd_read` 包装 | 0x88068300 | `(name, offset, len, dst)` → 拼接 `mtd read <name> <dst> <off> <len>` 并 `run_command` |
++| `mtd_write` 包装 | 0x88068388 | `(name, offset, len, src)` → `mtd write <name> <src> <off> <len>` |
++| `run_command` | 0x88032054 | `(cmd, flag)`；erase 直接用静态命令 `"mtd erase boot 0x160000 0x20000"`，避开 `.spread` 可能跳过坏块擦到下一块的包装 |
++| `crc32` | 0x8808284c | `(init_crc, buf, len)`，按 U-Boot 标准 CRC32（init=0 等价 `binascii.crc32`） |
++| `memset` / `strlen` / `strcpy` / `printf` | 0x88083f0c / 0x88083e30 / 0x88083d44 / 0x880852a8 | 标准签名 |
++
++### 3.3 hook 点与行为
++
++- **slot hook @ file 0x620dc**（原 `ldr x22,[x29,#0x90]`）→ `BL 0x88020200`：
++  - 使用栈帧 0x900 字节（2048 B 页缓冲 + 64 B metabuf + 保存寄存器）；
++  - 保存 x19/x21/x23–x26/x30，读取/判定 bootmeta 与 RESET 键，写回后设置 `w20`；
++  - 返回前恢复被保存寄存器，`x22=[x29,#0x90]`，恢复 sp；原主流程 `0x620e0` 接着执行。
++  - 主流程 `0x620ec..0x62138` 会用 `[x29+0x90+w20*8]` 检查所选槽指针；无效时自动切另一槽。
++- **bootargs hook @ file 0x624b4**（原 `add x1,x29,#0x100`）→ `BL hook_bootargs`（VA 0x8802048c）：
++  - 保存/恢复 x0、x19、x30；若当前 `w20==0`（recovery）且 strlen(bootargs) ≤ 0xec，
++    在 `x29+0x100` 的 0x100 字节 bootargs 缓冲尾部追加 `" sg350h.recovery=1 "`；
++  - 返回时恢复 x0（保留 `adrp x0,#0x880a2000` 的页面基址）、设置 `x1=x29+0x100`，回到 0x624b8。
++- **RESET 键检测**（未实机验证，依据 DTS 与 pinctrl 驱动推导）：
++  - pinctrl bank0 寄存器 0x10e20000，p0-14 mux 位 `[30:29]`，GPIO mux 值 1 → 清 `0x60000000` 后置 `0x20000000`；
++  - gpio0 基址 0x10d10000：`DIR` u16 @+0x00 清 bit0 为输入；`DATA` u16 @+0x14 bit0 为 0 表示按下；
++  - 首次采样按下后，用 `cntfrq_el0/5`（约 200 ms）忙等再次采样确认；`cntfrq_el0` 为 0 时直接判未按。
++  - 注意：直接读写这两个寄存器以及时钟计数在 zxboot 阶段的行为尚未实机验证。
++- **BootROM/安全启动**：原厂 BootROM 头含 RSA2048 描述；反汇编 `is_secure` 非安全路径返回 0 时跳过验签，
++  但修改 U-Boot 代码是否被 BootROM 接受**必须先用 1 字节版本补丁在串口实测确认**（需用户许可）。
++
++### 3.4 主机工具
++
++`target/linux/zte/sg350h-recovery/zxboot_patch.py`（仅操作离线文件，不碰设备）：
++
++```text
++info <dump>                             查看布局/版本/cave 状态
++make-bootmeta --out F [--size 0x800]    生成 bootmeta 镜像（默认 128 KiB，0x800 为页镜像）
++parse-bootmeta <file>                   校验/解码 bootmeta
++test-version <dump> <out>               仅改版本串 B07→B08 的 1 字节测试镜像
++build-blob <obj> <bin> <json>           从汇编 ELF 提取平坦 blob + 符号表
++stage2 <stock dump> <out>               生成补丁 boot 2 MiB 镜像（校验 stock sha256）
++verify-stage2 <patched dump>            离线校验补丁镜像
++compose ...                             阶段一旧组合命令（保留；block 7 patch-code 已不用于阶段二）
++```
+ 
+-阶段二 DTS 调整（`zx279133-star-sg350h.dts`，并行/SPI 两套分区都要改）：
++已生成的离线补丁镜像（基于 `SG350H-boot-mtd0-20261220.bin`，stock sha256
++`11076f1d…97a2f`）：
+ 
+-- 新增 `recovery` 分区 32 MiB @0x200000（替换 `ubiconcat0`）。
+-- `mtd-concat` 只保留 `ubiconcat1`（179 MiB，label 仍为 `ubi`），`reg` 改为 `0x0b300000`。
+-- 验证 `platform.sh` 的 `find_mtd_index kernel1/ubi` 仍工作，sysupgrade 正常。
+-- 首次安装恢复槽：从正常系统对 `recovery` 分区 `flash_erase` + `nandwrite`（或恢复模式 Web 后续加「更新恢复槽」功能）。
++- 输出 sha256：`fa0e31b3e4b7aa214bf55bcca21b5a7f65eccd414b0f3bb28cc81dab1692aa4b`
++- hook：0x620dc `49f8fe97` (`bl 0x88020200`)，0x624b4 `f6f7fe97` (`bl 0x8802048c`)
++- 改动擦除块：仅 1、3、6；其余字节与 stock 一致。
+ 
+ ---
+ 
+-## 5. 本阶段已创建的代码（分支 `sg350h-recovery`）
++## 4. 恢复槽镜像与安装脚本
++
++- 输入：ZWRT 构建产物 `zwrt-zte-zx279133-star_sg350h-initramfs.itb`。
++- 打包：`target/linux/zte/sg350h-recovery/build-recovery-slot.sh <initramfs.itb> <out.bin> [version]`
++  → `zte-onu-mkfw.py`，**不带 `-r`**（纯 FIT，rootfs_size=0），`--slot-size 0x2000000 --spare-blocks 4`，
++  产出 0x1e0 厂商头 + FIT 的 kernel0 恢复槽镜像。
++- CI（`.github/workflows/zwrt-build-sg350h.yml`，阶段一修改，尚未随分支推送）在构建后生成
++  `zwrt-zte-zx279133-star_sg350h-recovery-kernel0.bin` 并随 Release 发布。
++- `install.sh`（固件内 `/usr/share/sg350h-recovery/install.sh`）：
++  - 参数：`--recovery <file>` 必填，`--boot <file>` 可选；
++  - `--boot` 只在 initramfs 中接受（防止在正常系统上重写正在使用的 boot 分区）；
++  - 不提供 `--boot` 时可在正常系统更新 recovery 分区（新 DTS 下 recovery 与 UBI 独立）；
++  - 只擦写 boot 块 1/3/6；恢复槽整分区擦写；安装后可选清 bootmeta。
++
++阶段一/阶段二固件内文件：
+ 
+ ```
+ target/linux/zte/zx279133/base-files/
+-├── etc/init.d/sg350h-recovery                      # START=99；仅 board=star,sg350h 且 initramfs 时进入
++├── etc/init.d/sg350h-recovery                      # START=99；仅 SG350H initramfs 进入恢复 Web
++├── etc/init.d/sg350h-boot-ok                       # START=99；正常启动 30 s 后清 bootmeta tries
+ ├── usr/share/sg350h-recovery/
+-│   ├── common.sh                                    # 板卡/initramfs 判定等公共函数
+-│   ├── enter.sh                                     # 配 LAN/DHCP、防火墙停止、专用 uhttpd
+-│   └── flash.sh                                     # 后台 sysupgrade -n + 日志 + reboot
++│   ├── common.sh                                    # 板卡/initramfs 判定 + sg350h_bootmeta_clear()
++│   ├── enter.sh                                     # LAN/DHCP/uhttpd
++│   ├── flash.sh                                     # sysupgrade -n + 清 bootmeta + reboot
++│   ├── install.sh                                   # 阶段二安装/迁移脚本
++│   └── bootmeta-clear.bin                           # 2048 B 清零 bootmeta 页
+ └── www/recovery/
+-    ├── index.html                                   # 恢复 Web 页面（状态/拖拽上传/进度/日志/重启）
+-    └── cgi-bin/recovery                             # CGI：status/upload/flash/log/reboot
+-
+-target/linux/zte/sg350h-recovery/
+-├── README.md
+-├── zxboot_patch.py                                  # boot dump info / bootmeta 生成解析 / 1 字节测试补丁 / compose
+-└── build-recovery-slot.sh                           # initramfs.itb → kernel0 纯 FIT 槽镜像
+-
+-docs/sg350h-recovery.md                              # 本文档
+-.github/workflows/zwrt-build-sg350h.yml              # 新增生成 recovery-kernel0.bin 步骤
++    ├── index.html                                   # 恢复 Web 页面
++    └── cgi-bin/recovery                             # CGI status/upload/flash/log/reboot
+ ```
+ 
+-正常固件启动时：`sg350h-recovery` 脚本在 `/` 为 overlay 时直接返回，不启动任何服务；仅多占几十 KB rootfs。
+-其他 zx279133 机型：`common.sh` 用 `/proc/device-tree/compatible` 精确匹配 `star,sg350h`，不生效。
+-
+-### 5.1 Web / CGI 接口
++### 4.1 Web / CGI 接口（阶段一已实现，未改动）
+ 
+ | 方法 | URL | 说明 |
+ |---|---|---|
+-| GET | `/cgi-bin/recovery?action=status` | JSON：版本、内核、内存、uptime、已上传镜像大小/SHA-256、是否刷写中 |
+-| POST | `/cgi-bin/recovery?action=upload` | 原始二进制 body（`Content-Length` 必须），上限 64 MiB；可选请求头 `X-SG350H-SHA256` 校验；返回 size+sha256 |
+-| POST | `/cgi-bin/recovery?action=flash` | 启动后台 `flash.sh`（立即返回，日志写入 `/tmp/sg350h-recovery/flash.log`） |
++| GET | `/cgi-bin/recovery?action=status` | JSON：版本、内核、内存、uptime、上传大小/SHA-256、是否刷写中 |
++| POST | `/cgi-bin/recovery?action=upload` | 原始二进制 body（Content-Length 必须），≤64 MiB；可选 `X-SG350H-SHA256` |
++| POST | `/cgi-bin/recovery?action=flash` | 启动后台 `flash.sh`，立即返回 |
+ | GET | `/cgi-bin/recovery?action=log` | 最近 200 行刷写日志 |
+ | POST | `/cgi-bin/recovery?action=reboot` | 刷写中拒绝；延迟 1s 重启 |
+ 
+-刷写走 ZWRT 现有 `/sbin/sysupgrade -n` → `lib/upgrade/platform.sh` 的
+-`zte_zxboot_ubi_do_upgrade`：校验 tar/board 目录、kernel 槽魔数/尺寸/FIT magic，擦写 `kernel1`，再写 UBI。
+-恢复环境不保留配置（`-n`），避免从已损坏的系统拉取配置。
+-
+ ---
+ 
+-## 6. 验证步骤
+-
+-### 阶段一（无需刷写 NAND 的验证）
++## 5. 已完成的离线验证（未接触路由器）
++
++1. `build-zxboot-patch.sh` 用 Apple clang `-target aarch64-none-elf` 汇编成功；blob 832 B < cave 0x600 B。
++2. `zxboot_patch.py stage2` 严格校验 stock sha256、版本串、两条原指令与 cave 全 0xFF；生成镜像后
++   `verify-stage2` 通过；capstone 反汇编确认两条 hook 分别落到 `0x88020200` / `0x8802048c`，
++   外部 `bl` 均解析到正确 U-Boot 函数（如 0x88068300、0x8808284c 等）。
++3. **Unicorn 2.1.4 AArch64 仿真测试**（本地工作区脚本，非仓库依赖）覆盖 8 类场景全部通过：
++   - meta 无效 + 未按键 → normal，写回 tries=1/seq=1/valid CRC；
++   - clear meta、tries=2 → normal，tries 递增/seq 递增；
++   - tries=3 → recovery，清 tries/flags/seq++；
++   - flags=3 → recovery，清标志；
++   - meta 无效 + RESET（含 200 ms 计时路径）→ recovery 且不写 meta；
++   - meta 有效 + RESET → recovery，tries=0/flags=0/seq++ 写回；
++   - bootargs 追加、normal 不追加、长度 >0xec 不追加、=0xec 追加；
++   - 寄存器保存/恢复、x22=slot0 指针、栈平衡、pinctrl mux 与 GPIO 方向位写入均断言通过。
++4. Python `py_compile`、shell 脚本 `sh -n` 全部通过。
++5. DTS 静态检查：两套分区 boot 去 read-only、recovery 32 MiB、ubi-concat 单设备 + 0xb300000 已同步。
+ 
+-1. 重新构建固件（CI 或本地）：`CONFIG_TARGET_ROOTFS_INITRAMFS=y`，确认产物含
+-   `*-initramfs.itb`、`*-recovery-kernel0.bin`，且 rootfs 中：
+-   - `/etc/init.d/sg350h-recovery`（755）
+-   - `/usr/share/sg350h-recovery/{enter,flash,common}.sh`
+-   - `/www/recovery/index.html`、`/www/recovery/cgi-bin/recovery`（755）
+-2. 串口/TTL 下用原厂 U-Boot 的 TFTP 在内存中启动 initramfs（不写 NAND）：
+-   `tftpboot 0x... initramfs.itb; bootm`（地址按 U-Boot `loadaddr` 习惯）。
+-3. 预期串口出现 `[sg350h-recovery] recovery environment ready`；lan1/lan2 接电脑应拿到 192.168.1.100–249；
+-   浏览器打开 `http://192.168.1.1/` 看到恢复中心。
+-4. 页面端到端自测：上传 sysupgrade.bin 看 SHA-256、日志；真实刷写留到阶段二恢复槽落盘后测。
++---
+ 
+-### 阶段二（落盘恢复槽与 zxboot 补丁）
++## 6. 后续实机验证步骤（必须等用户明确允许）
+ 
+-1. 1 字节版本补丁镜像先串口验证 BootROM 放行（或先只测非安全启动行为）。
+-2. DTS 调整 + `sysupgrade` 回归；把恢复槽写入 kernel0。
+-3. 打 zxboot 补丁：RESET 键触发 / bootmeta 计数触发 / kernel1 无效回退；
+-   `sg350h-boot-ok` 在正常系统启动后清 tries。
+-4. 实测：正常启动→`sysupgrade -n`→重启→正常；拔电/写坏 kernel1→重启自动进恢复 Web→上传原厂 sysupgrade.bin→恢复。
++1. **BootROM 放行验证**：先准备 1 字节版本补丁镜像，在用户许可下通过串口/已确认安全的方式实测
++   BootROM 接受修改后的 U-Boot；保留原厂 2 MiB boot dump 与串口恢复手段。
++2. **新 initramfs 内存启动**：TFTP 启动新 `initramfs.itb`，确认新 DTS 下 `mtd` 列表出现 `recovery`、
++   `ubi` 大小为 179 MiB；不写 NAND 先检查 `/proc/mtd`。
++3. **安装阶段二**：运行 `install.sh --recovery ... --boot ...` 后，读取 boot 块 1/3/6 与 block 11
++   校验；再 `sysupgrade -n` 写 kernel1 + 179 MiB UBI。
++4. **触发测试**：正常启动检查 bootmeta 计数/30 s 清零日志；按 RESET 上电应进入恢复 Web；
++   连续 3 次中断正常启动应自动进恢复；恢复 Web 上传 sysupgrade 后应清计数并正常重启。
++5. **坏 kernel1 回退**：擦除 kernel1 头部（在用户许可下）确认原厂切槽逻辑进入 recovery。
+ 
+ ---
+ 
+-## 7. 风险与待优化
+-
+-- **BootROM 验签/完整性**：改 U-Boot 代码后是否放行需实测；先验证 1 字节改动，再验证块 7 注入代码。
+-- **原厂 zxboot 槽选择顺序**：kernel0 变为有效纯 FIT 槽后，默认行为可能变成优先 kernel0；
+-  必须完成阶段二补丁后才可以写入恢复槽，**阶段一禁止提前把恢复槽写进 kernel0**。
+-- **bootmeta 读写**：`boot` 分区在 Linux DTS 标 read-only（实测 sysfs flags=0x0），阶段二只由 zxboot 读写，
+-  Linux 侧清零可由 zxboot 在启动成功标记？或通过 `flash_erase/nandwrite` 实测；块 11 为独立擦除块，安全可擦。
+-- **RESET 键去抖/误触发**：阶段二加 200 ms 采样确认；恢复启动后不循环进入（FORCE 清一次）。
+-- **Web 安全**：恢复页面无登录，仅监听 LAN；恢复模式下不接 WAN 口（仅 lan1/lan2 桥）。后续可加简单密码。
+-- **UBI 缩小**：rootfs_data 从 190.7 MiB → ≈158 MiB，需确认现有 overlay 用量与 sysupgrade 写 UBI 容量检查。
+-- **kernel0 恢复槽更新**：后续可在正常系统或恢复 Web 里增加「更新恢复槽」入口。
+-- **断电安全**：刷写中断后果与原厂 sysupgrade 相同（kernel1/UBI 损坏），由恢复槽 + RESET 键兜底。
+\ No newline at end of file
++## 7. 风险与待确认项
++
++- **BootROM 完整性/验签**：改 U-Boot 代码是否放行未实机验证；先做 1 字节版本补丁测试。
++- **GPIO/pinctrl 复位键寄存器**：p0-14 mux/GPIO0 寄存器地址与位段由 DTS/pinctrl 驱动反推，
++  未在 zxboot 阶段验证；存在读不到按键或误触发风险，需串口实测确认。
++- **`mtd erase boot 0x160000 0x20000` 行为**：U-Boot 2021.01 普通 `mtd erase` 在 block 11 为坏块时的
++  返回/跳过行为未实测；代码在 erase 返回非 0 时跳过 write，避免误写。`.spread` 包装可能导致跨块，
++  故未使用。
++- **NAND 磨损**：正常启动每次 2 次 block 11 擦写（zxboot 计数 + boot-ok 清零）；按 10 万次寿命估算
++  约 5 万次启动，后续可优化减少写入。
++- **block 11 损坏**：计数退化（每次按无效 meta 处理，正常槽仍可启动，RESET 仍可进恢复）；
++  坏块时写入被跳过并继续启动。
++- **UBI 首次迁移**：必须按 2.1 从 RAM initramfs 执行；直接旧→新 sysupgrade 会导致新内核挂载 UBI 失败。
++  迁移前备份配置；恢复槽写入会覆盖原 `ubiconcat0` 中的旧 UBI 数据。
++- **恢复槽更新**：当前只通过 `install.sh` 手工/串口环境更新，Web 页面尚无「更新恢复槽」入口。
++- **Web 安全**：恢复页面无登录，仅监听 LAN；恢复模式下只使用 lan1/lan2（fallback 桥接 1–4）。
++- **安全启动/断电**：刷新 boot 块 1/3/6 时断电需 BTL 串口恢复；先确保用户允许并备好串口工具。
+diff --git a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts
+index 52bc8d9f..2d710e77 100644
+--- a/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts
++++ b/target/linux/zte/files/arch/arm64/boot/dts/zte/zx279133-star-sg350h.dts
+@@ -105,12 +105,15 @@
+ 	};
+ 
+ 	/*
+-	 * Concatenate the two non-contiguous reclaimable NAND spans into a
+-	 * single 211 MiB (0x0d300000) shared "ubi" MTD partition ("linux,ubi",
+-	 * hosting dynamic ubi0:rootfs SquashFS + ubi0:rootfs_data UBIFS overlay
+-	 * while kernel1 @ 0x02200000 stores the pure 0x99999999 FIT kernel):
+-	 *  - ubiconcat0: 32 MiB  @ 0x00200000 (reclaimed OEM kernel0)
+-	 *  - ubiconcat1: 179 MiB @ 0x04c00000 (merged usercfg..plugin_data)
++	 * Stage-2 recovery layout:
++	 *  - kernel0 @ 0x00200000 (32 MiB, OEM recovery slot) is exposed as the
++	 *    plain "recovery" MTD partition and holds a kernel+initramfs FIT.
++	 *  - The shared "ubi" MTD partition ("linux,ubi", hosting dynamic
++	 *    ubi0:rootfs SquashFS + ubi0:rootfs_data UBIFS overlay) is now just
++	 *    the 179 MiB (0x0b300000) ubiconcat1 span @ 0x04c00000 (merged
++	 *    usercfg..plugin_data). The single-device mtd-concat wrapper keeps
++	 *    the virtual "ubi" device name and ECC metadata unchanged.
++	 *  - kernel1 @ 0x02200000 stores the normal pure 0x99999999 FIT kernel.
+ 	 * Boot-mode gated via zxic,boot-ctrl (0x10e10170 [1:0]):
+ 	 *  - 1 = Parallel Denali NAND (&nand)
+ 	 *  - 3 = SPI-NAND (&spifc)
+@@ -119,7 +122,7 @@
+ 		compatible = "mtd-concat";
+ 		zte,boot-mode-mask = <0x3>;
+ 		zte,boot-mode-match = <0x1>;
+-		devices = <&ubiconcat0 &ubiconcat1>;
++		devices = <&ubiconcat1>;
+ 
+ 		partitions {
+ 			compatible = "fixed-partitions";
+@@ -129,7 +132,7 @@
+ 			partition@0 {
+ 				compatible = "linux,ubi";
+ 				label = "ubi";
+-				reg = <0x00000000 0x0d300000>;
++				reg = <0x00000000 0x0b300000>;
+ 			};
+ 		};
+ 	};
+@@ -138,7 +141,7 @@
+ 		compatible = "mtd-concat";
+ 		zte,boot-mode-mask = <0x3>;
+ 		zte,boot-mode-match = <0x3>;
+-		devices = <&spi_ubiconcat0 &spi_ubiconcat1>;
++		devices = <&spi_ubiconcat1>;
+ 
+ 		partitions {
+ 			compatible = "fixed-partitions";
+@@ -148,7 +151,7 @@
+ 			partition@0 {
+ 				compatible = "linux,ubi";
+ 				label = "ubi";
+-				reg = <0x00000000 0x0d300000>;
++				reg = <0x00000000 0x0b300000>;
+ 			};
+ 		};
+ 	};
+@@ -210,17 +213,15 @@
+ 			partition@0 {
+ 				label = "boot";
+ 				reg = <0x00000000 0x00200000>;
+-				read-only;
+ 			};
+ 
+ 			/*
+-			 * Reclaimed OEM kernel0 (32 MiB). Stock zxboot scans
+-			 * kernel0 for 0x99999999 magic, skips UBI ("UBI#"),
+-			 * and boots kernel1 @ 0x02200000 regardless of
+-			 * BootImageNum.
++			 * OEM kernel0 (32 MiB) repurposed as the recovery slot:
++			 * patched zxboot boots this pure-FIT kernel+initramfs
++			 * image (slot 0) on RESET key / boot failure.
+ 			 */
+-			ubiconcat0: partition@200000 {
+-				label = "ubiconcat0";
++			partition@200000 {
++				label = "recovery";
+ 				reg = <0x00200000 0x02000000>;
+ 			};
+ 
+@@ -295,11 +296,10 @@
+ 			partition@0 {
+ 				label = "boot";
+ 				reg = <0x00000000 0x00200000>;
+-				read-only;
+ 			};
+ 
+-			spi_ubiconcat0: partition@200000 {
+-				label = "ubiconcat0";
++			partition@200000 {
++				label = "recovery";
+ 				reg = <0x00200000 0x02000000>;
+ 			};
+ 
+diff --git a/target/linux/zte/sg350h-recovery/README.md b/target/linux/zte/sg350h-recovery/README.md
+index 20f00e05..8390ae05 100644
+--- a/target/linux/zte/sg350h-recovery/README.md
++++ b/target/linux/zte/sg350h-recovery/README.md
+@@ -1,17 +1,31 @@
+ # SG350H recovery host tools
+ 
+-阶段一工具骨架（离线操作镜像文件，不改设备）：
++阶段二工具（全部只操作离线镜像文件，不改设备；未经用户允许禁止刷写实测）：
+ 
+ - `build-recovery-slot.sh <initramfs.itb> <out.bin> [version]`
+   调 `../mkfw/zte-onu-mkfw.py` 把 ZWRT `initramfs.itb` 包成 kernel0 用的纯 FIT 槽镜像
+-  （无 `-r`，`--slot-size 0x2000000 --spare-blocks 4`）。
++  （无 `-r`，`--slot-size 0x2000000 --spare-blocks 4`），用于 `recovery` 分区。
++- `build-zxboot-patch.sh [out-dir]`
++  用 AArch64-capable clang 汇编 `zxboot_stage2.S`，并由 `zxboot_patch.py build-blob`
++  提取重定位后的平坦 blob 与符号表，生成 `zxboot_stage2.bin`（832 B）与 `zxboot_stage2.json`。
+ - `zxboot_patch.py info <mtd0-boot.bin>`
+-  打印 boot 2 MiB 布局、版本串、U-Boot 基址/阶段二 hook 地址。
+-- `zxboot_patch.py make-bootmeta --out bootmeta.bin [--tries N --max-tries 3 --flags 0x1]`
++  打印 boot 2 MiB 布局、版本串、cave 状态、阶段二 hook 地址。
++- `zxboot_patch.py make-bootmeta --out bootmeta.bin [--size 0x800] [--tries N --max-tries 3 --flags 0x1]`
++  默认输出 128 KiB 整块；`--size 0x800` 生成块 11 页镜像（固件里的 `bootmeta-clear.bin` 即 2048 B）。
+ - `zxboot_patch.py parse-bootmeta bootmeta.bin`
+ - `zxboot_patch.py test-version <mtd0-boot.bin> <out-2m.bin>`
+   1 字节版本串测试补丁（`SGUV2.0.0B07` → `B08`），用于串口验证 BootROM 是否放行修改后的镜像。
+-- `zxboot_patch.py compose <mtd0-boot.bin> --out <out-2m.bin> [--version-test] [--bootmeta bootmeta.bin] [--patch-code blob.bin]`
+-  组合最终 2 MiB boot 镜像（只往空闲块写；区域非空会拒绝）。
++- `zxboot_patch.py stage2 <mtd0-boot.bin> <out-2m.bin> [--blob ... --map ...]`
++  对已知 stock 镜像（sha256 `11076f1d…97a2f`）应用阶段二补丁：
++  - 注入 blob 到 U-Boot 内 FF cave（文件 `0x20200..0x20800`）；
++  - hook `0x620dc`（slot 选择）与 `0x624b4`（bootargs 追加 `sg350h.recovery=1`）；
++  - 版本串 `SGUV2.0.0B07` → `SGUV2.0.0B08`；
++  - 只改 NAND 擦除块 1、3、6。
++- `zxboot_patch.py verify-stage2 <patched-2m.bin>`
++  校验版本串、cave blob、两条 hook 指令。
++- `zxboot_patch.py compose <dump> --out <out-2m.bin> ...`
++  阶段一旧组合命令（保留；block 7 patch-code 已不用于阶段二）。
+ 
+-完整设计、分区/bootmeta 规范与阶段二计划见 `docs/sg350h-recovery.md`。
+\ No newline at end of file
++阶段二安装/迁移在固件内进行：新 initramfs 下运行
++`/usr/share/sg350h-recovery/install.sh --recovery <recovery-kernel0.bin> --boot <boot-patched-2m.bin>`，
++再 `sysupgrade -n <sysupgrade.bin>`。详见 `docs/sg350h-recovery.md`。
+diff --git a/target/linux/zte/sg350h-recovery/build-zxboot-patch.sh b/target/linux/zte/sg350h-recovery/build-zxboot-patch.sh
+new file mode 100755
+index 00000000..0ad7187a
+--- /dev/null
++++ b/target/linux/zte/sg350h-recovery/build-zxboot-patch.sh
+@@ -0,0 +1,27 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Build the stage-2 zxboot injection blob (assembly -> flat binary + symbol map).
++#
++# Requires an AArch64-capable clang on the host. The resulting blob is committed
++# under target/linux/zte/sg350h-recovery/ so normal firmware builds do not need
++# a cross toolchain just to assemble it.
++#
++# Usage: build-zxboot-patch.sh [out-dir]
++
++set -eu
++
++SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
++OUT_DIR="${1:-$SELF_DIR}"
++SRC="$SELF_DIR/zxboot_stage2.S"
++OBJ="$(mktemp "${TMPDIR:-/tmp}/zxboot_stage2.XXXXXX.o")"
++trap 'rm -f "$OBJ"' EXIT
++
++CLANG="${CLANG:-clang}"
++command -v "$CLANG" >/dev/null 2>&1 || {
++	echo "error: $CLANG not found (need AArch64-capable clang)" >&2
++	exit 1
++}
++
++"$CLANG" -target aarch64-none-elf -c "$SRC" -o "$OBJ"
++python3 "$SELF_DIR/zxboot_patch.py" build-blob "$OBJ" \
++	"$OUT_DIR/zxboot_stage2.bin" "$OUT_DIR/zxboot_stage2.json"
+diff --git a/target/linux/zte/sg350h-recovery/zxboot_patch.py b/target/linux/zte/sg350h-recovery/zxboot_patch.py
+index 126edff7..5993ee67 100755
+--- a/target/linux/zte/sg350h-recovery/zxboot_patch.py
++++ b/target/linux/zte/sg350h-recovery/zxboot_patch.py
+@@ -1,28 +1,36 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: GPL-2.0-only
+-"""SG350H zxboot patch / bootmeta helper (stage 1 skeleton).
++"""SG350H zxboot patch / bootmeta helper (offline only).
+ 
+ Works on the 2 MiB `boot` MTD dump (/dev/mtd0) of STAR SG350H (ZX279133,
+ SGUV2.0.0B07, U-Boot 2021.01).
+ 
+-NAND layout inside the 2 MiB boot partition (128 KiB erase blocks):
++The boot partition is a two-stage image:
+ 
+-    0x000000 - 0x0d1630   ZXIC BootROM header + U-Boot (read-only in Linux)
+-    0x0d1630 - 0x0e0000   free tail of block 6 (same erase block as U-Boot tail)
+-    0x0e0000 - 0x100000   block 7  : reserved for zxboot patch-code blob
+-    0x100000 - 0x160000   blocks 8-10: free / future
+-    0x160000 - 0x180000   block 11 : bootmeta block
++    0x000000 - 0x009c80   ZXIC BootROM header + first-stage BTL (serial CLI)
++    0x009c80 - 0x020000   zero padding
++    0x020000 - 0x0d1630   U-Boot proper (entry 0x20028, text 0x20800)
++    0x0201f8 - 0x020800   FF cave inside U-Boot proper (stage-2 code lives here)
++    0x0d1600 - 0x0d160c   U-Boot version string (SGUV2.0.0B07 -> B08 marker)
++    0x0d1630 - 0x0e0000   free tail of erase block 6
++    0x0e0000 - 0x100000   block 7  : reserved (legacy stage-1 idea, unused)
++    0x160000 - 0x180000   block 11 : bootmeta block (128 KiB erase block)
+     0x180000 - 0x1a0000   block 12 : U-Boot env (custom CRC, do not touch)
+     0x1a0000 - 0x200000   blocks 13-15: zeroed reserve
+ 
++Stage 2 patches three erase blocks of the stock image:
++  - block 1: inject code into the U-Boot FF cave (file 0x20200..0x20800)
++  - block 3: replace two instructions with BLs into the cave
++             (0x620dc slot selection hook, 0x624b4 bootargs hook)
++  - block 6: bump version marker B07 -> B08 so the image is identifiable
++
+ This tool only manipulates offline image files; it never flashes anything.
+-Stage 2 wires the patched zxboot to read/write these blocks (RESET-button
+-trigger, boot_tries increment, fallback to the kernel0 recovery slot).
+ """
+ 
+ import argparse
+ import binascii
+ import hashlib
++import json
+ import re
+ import struct
+ import sys
+@@ -35,8 +43,18 @@ UBOOT_END = 0x0D1630
+ FREE_TAIL_START = 0x0D1630
+ FREE_TAIL_END = 0x0E0000
+ 
+-PATCH_CODE_OFF = 0x0E0000
+-PATCH_CODE_SIZE = 0x20000  # block 7
++CAVE_OFF = 0x020200
++CAVE_SIZE = 0x000600  # file 0x20200..0x20800 (linear 0x88020200..0x88020800)
++CAVE_END = CAVE_OFF + CAVE_SIZE
++
++HOOK_SLOT_OFF = 0x0620DC
++HOOK_BOOTARGS_OFF = 0x0624B4
++HOOK_SLOT_STOCK = bytes.fromhex("b64b40f9")      # ldr x22, [x29, #0x90]
++HOOK_BOOTARGS_STOCK = bytes.fromhex("a1030491")  # add x1, x29, #0x100
++UBOOT_VA_BASE = 0x88000000
++
++PATCH_CODE_OFF = 0x0E0000  # legacy block 7, unused by stage 2
++PATCH_CODE_SIZE = 0x20000
+ BOOTMETA_OFF = 0x160000
+ BOOTMETA_SIZE = 0x20000  # block 11
+ ENV_OFF = 0x180000
+@@ -46,17 +64,14 @@ ZERO_RESERVE_OFF = 0x1A0000
+ BOOTROM_HEADER_MAGIC = b"0001ZXIC"
+ VERSION_STRING_OFF = 0x0D1600
+ VERSION_STRING_LEN = 12  # "SGUV2.0.0B07"
++VERSION_STOCK = b"SGUV2.0.0B07"
++VERSION_STAGE2 = b"SGUV2.0.0B08"
+ IMAGE_LEN_OFF = 0x0D1624  # little-endian u32, == UBOOT_END in stock dump
++STOCK_SHA256 = "11076f1d21a6fb259df8e153a1e97e9de07967bfdc64c16945f637413df97a2f"
+ 
+-# Stage 2 hook points inside the stock U-Boot (file offset = VA - 0x88000000).
+-# Recorded here so the next stage has a single source of truth.
+-UBOOT_VA_BASE = 0x88000000
+ STAGE2_HOOKS = {
+-    "zxboot_flow": (0x062000, 0x0626B4),
+-    "msg_switch_to_kernel": (0x0A213E, 0x0A213E),
+-    "msg_search_kernel_failed": (0x0A2101, 0x0A2101),
+-    "msg_bootm_cmd": (0x0A22D7, 0x0A22D7),
+-    "msg_boot_kernel_failed": (0x0A22E5, 0x0A22E5),
++    "slot_select": (HOOK_SLOT_OFF, 0x0624B4),
++    "bootargs": (HOOK_BOOTARGS_OFF, 0x0624B4),
+ }
+ 
+ BOOTMETA_MAGIC = b"SGRC"
+@@ -66,6 +81,10 @@ BOOTMETA_STRUCT_SIZE = struct.calcsize(BOOTMETA_FORMAT)
+ BOOTMETA_FLAG_FORCE_RECOVERY = 1 << 0
+ BOOTMETA_FLAG_RECOVERY_REQUEST = 1 << 1
+ 
++SELF_DIR = Path(__file__).resolve().parent
++DEFAULT_BLOB = SELF_DIR / "zxboot_stage2.bin"
++DEFAULT_MAP = SELF_DIR / "zxboot_stage2.json"
++
+ 
+ def die(msg: str) -> None:
+     print(f"error: {msg}", file=sys.stderr)
+@@ -104,9 +123,17 @@ def crc32_u32(data: bytes) -> int:
+     return binascii.crc32(data) & 0xFFFFFFFF
+ 
+ 
+-def pack_bootmeta(tries: int = 0, max_tries: int = 3, flags: int = 0, seq: int = 0) -> bytes:
++def pack_bootmeta(
++    tries: int = 0,
++    max_tries: int = 3,
++    flags: int = 0,
++    seq: int = 0,
++    size: int = BOOTMETA_SIZE,
++) -> bytes:
+     if not (0 <= max_tries <= 0xFFFF):
+         die("max_tries must fit in u16")
++    if size < BOOTMETA_STRUCT_SIZE:
++        die(f"bootmeta size must be at least {BOOTMETA_STRUCT_SIZE} bytes")
+     body = struct.pack(
+         "<4sHHIII8s",
+         BOOTMETA_MAGIC,
+@@ -117,7 +144,7 @@ def pack_bootmeta(tries: int = 0, max_tries: int = 3, flags: int = 0, seq: int =
+         seq & 0xFFFFFFFF,
+         b"\x00" * 8,
+     )
+-    block = bytearray(b"\xFF" * BOOTMETA_SIZE)
++    block = bytearray(b"\xFF" * size)
+     block[: len(body)] = body
+     block[len(body) : len(body) + 4] = struct.pack("<I", crc32_u32(body))
+     return bytes(block)
+@@ -145,30 +172,191 @@ def parse_bootmeta(buf: bytes) -> dict:
+     }
+ 
+ 
++def encode_bl(pc: int, target: int) -> bytes:
++    if target % 4 or pc % 4:
++        die("unaligned BL target")
++    disp = target - pc
++    if not (-(1 << 27) <= disp < (1 << 27)):
++        die(f"BL target out of range: {pc:#x} -> {target:#x}")
++    return struct.pack("<I", 0x94000000 | ((disp >> 2) & 0x03FFFFFF))
++
++
++# ---------------------------------------------------------------------------
++# ELF64 flat-binary extraction for zxboot_stage2.S
++# ---------------------------------------------------------------------------
++
++def _elf_sections(d: bytes) -> tuple[list[dict], bytes]:
++    if d[:4] != b"\x7fELF" or d[4] != 2 or d[5] != 1:
++        die("not a little-endian ELF64 object")
++    e_shoff = struct.unpack_from("<Q", d, 0x28)[0]
++    e_shentsize = struct.unpack_from("<H", d, 0x3A)[0]
++    e_shnum = struct.unpack_from("<H", d, 0x3C)[0]
++    e_shstrndx = struct.unpack_from("<H", d, 0x3E)[0]
++    secs = []
++    for i in range(e_shnum):
++        o = e_shoff + i * e_shentsize
++        name, typ, flags, addr, off, size, link, info, align, entsize = struct.unpack_from(
++            "<IIQQQQIIQQ", d, o
++        )
++        secs.append(
++            dict(
++                name=name, typ=typ, flags=flags, addr=addr, off=off,
++                size=size, link=link, info=info, align=align, entsize=entsize,
++            )
++        )
++    shstr = secs[e_shstrndx]
++    for s in secs:
++        end = d.index(b"\0", shstr["off"] + s["name"])
++        s["sname"] = d[shstr["off"] + s["name"] : end].decode()
++    return secs, d[shstr["off"] : shstr["off"] + shstr["size"]]
++
++
++def _elf_symbols(d: bytes, secs: list[dict]) -> dict[str, int]:
++    symtab = next((s for s in secs if s["sname"] == ".symtab"), None)
++    strtab = next((s for s in secs if s["sname"] == ".strtab"), None)
++    syms: dict[str, int] = {}
++    if not symtab or not strtab:
++        return syms
++    for i in range(symtab["size"] // 24):
++        o = symtab["off"] + i * 24
++        st_name, _info, _other, _shndx, st_value, _size = struct.unpack_from(
++            "<IBBHQQ", d, o
++        )
++        if not st_name:
++            continue
++        end = d.index(b"\0", strtab["off"] + st_name)
++        name = d[strtab["off"] + st_name : end].decode()
++        syms[name] = st_value
++    return syms
++
++
++def extract_text(obj_path: Path, out_bin: Path, out_map: Path) -> None:
++    d = obj_path.read_bytes()
++    secs, _ = _elf_sections(d)
++    text = next((s for s in secs if s["sname"] == ".text"), None)
++    if not text:
++        die("object has no .text section")
++    blob = bytearray(d[text["off"] : text["off"] + text["size"]])
++    syms = _elf_symbols(d, secs)
++    symtab = next((s for s in secs if s["sname"] == ".symtab"), None)
++
++    for s in secs:
++        if not s["sname"].startswith(".rela"):
++            continue
++        for i in range(s["size"] // 24):
++            o = s["off"] + i * 24
++            r_offset, r_info, r_addend = struct.unpack_from("<QQq", d, o)
++            r_type = r_info & 0xFFFFFFFF
++            r_sym = r_info >> 32
++            symval = 0
++            if symtab and r_sym:
++                o2 = symtab["off"] + r_sym * 24
++                _n, _i, _o, _sh, st_value, _sz = struct.unpack_from("<IBBHQQ", d, o2)
++                symval = st_value
++            target = symval + r_addend
++            if r_type in (282, 283):  # R_AARCH64_JUMP26 / CALL26
++                if r_offset % 4 or target % 4:
++                    die(f"unaligned branch relocation at {r_offset:#x}")
++                disp = (target - r_offset) >> 2
++                if not (-(1 << 25) <= disp < (1 << 25)):
++                    die(f"branch relocation out of range at {r_offset:#x} -> {target:#x}")
++                ins = struct.unpack_from("<I", blob, r_offset)[0]
++                ins = (ins & 0xFC000000) | (disp & 0x03FFFFFF)
++                struct.pack_into("<I", blob, r_offset, ins)
++            else:
++                die(f"unsupported relocation type {r_type} at {r_offset:#x}")
++
++    for sym in ("hook_slot", "hook_bootargs"):
++        if sym not in syms:
++            die(f"missing symbol {sym} in object")
++        if syms[sym] % 4:
++            die(f"symbol {sym} not 4-byte aligned")
++        if not (0 <= syms[sym] < len(blob)):
++            die(f"symbol {sym} outside .text")
++
++    if len(blob) > CAVE_SIZE:
++        die(f"stage-2 blob too large ({len(blob)} > {CAVE_SIZE})")
++
++    out_bin.write_bytes(blob)
++    out_map.write_text(json.dumps(syms, indent=2, sort_keys=True) + "\n")
++    print(f"text size : {len(blob)} bytes ({len(blob):#x}), cave budget {CAVE_SIZE:#x}")
++    print(f"hook_slot : +{syms['hook_slot']:#x} -> VA {UBOOT_VA_BASE + CAVE_OFF + syms['hook_slot']:#010x}")
++    print(f"hook_bootargs: +{syms['hook_bootargs']:#x} -> VA {UBOOT_VA_BASE + CAVE_OFF + syms['hook_bootargs']:#010x}")
++    print(f"wrote {out_bin} and {out_map}")
++
++
++def load_stage2_assets(blob_path: Path, map_path: Path) -> tuple[bytes, dict[str, int]]:
++    if not blob_path.is_file():
++        die(f"stage-2 blob not found: {blob_path}")
++    if not map_path.is_file():
++        die(f"stage-2 symbol map not found: {map_path}")
++    blob = blob_path.read_bytes()
++    if not blob or len(blob) > CAVE_SIZE:
++        die(f"invalid stage-2 blob size: {len(blob)} bytes (cave {CAVE_SIZE})")
++    try:
++        symbols = json.loads(map_path.read_text())
++    except json.JSONDecodeError as exc:
++        die(f"invalid symbol map JSON: {exc}")
++    for sym in ("hook_slot", "hook_bootargs"):
++        if sym not in symbols:
++            die(f"symbol map missing {sym}")
++    return blob, symbols
++
++
++def apply_stage2(data: bytearray, blob: bytes, symbols: dict[str, int]) -> None:
++    if sha256_hex(data) != STOCK_SHA256:
++        die(
++            "input boot dump differs from the known SGUV2.0.0B07 stock image "
++            f"(sha256 {STOCK_SHA256}); refusing to guess patch offsets"
++        )
++    if not region_all_ff(data, CAVE_OFF, CAVE_SIZE):
++        die(f"cave {CAVE_OFF:#x}..{CAVE_END:#x} is not empty FF")
++    if bytes(data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN]) != VERSION_STOCK:
++        die("unexpected stock version string")
++    if bytes(data[HOOK_SLOT_OFF : HOOK_SLOT_OFF + 4]) != HOOK_SLOT_STOCK:
++        die(f"hook point {HOOK_SLOT_OFF:#x} does not match stock instruction")
++    if bytes(data[HOOK_BOOTARGS_OFF : HOOK_BOOTARGS_OFF + 4]) != HOOK_BOOTARGS_STOCK:
++        die(f"hook point {HOOK_BOOTARGS_OFF:#x} does not match stock instruction")
++
++    data[CAVE_OFF : CAVE_OFF + len(blob)] = blob
++    # Rest of cave remains FF; copy the blob explicitly so re-running is safe.
++    data[CAVE_OFF + len(blob) : CAVE_END] = b"\xFF" * (CAVE_SIZE - len(blob))
++
++    slot_target = CAVE_OFF + symbols["hook_slot"]
++    bootargs_target = CAVE_OFF + symbols["hook_bootargs"]
++    data[HOOK_SLOT_OFF : HOOK_SLOT_OFF + 4] = encode_bl(HOOK_SLOT_OFF, slot_target)
++    data[HOOK_BOOTARGS_OFF : HOOK_BOOTARGS_OFF + 4] = encode_bl(HOOK_BOOTARGS_OFF, bootargs_target)
++    data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN] = VERSION_STAGE2
++
++
+ def cmd_info(args: argparse.Namespace) -> int:
+     data = load_boot(Path(args.dump))
+     ver_off, ver = find_version(data)
+-    print(f"image          : {args.dump}")
+-    print(f"size           : {len(data)} bytes ({len(data) // BLOCK_SIZE} x 128 KiB blocks)")
+-    print(f"sha256         : {sha256_hex(data)}")
+-    print(f"bootrom magic  : {'yes' if BOOTROM_HEADER_MAGIC in data[:0x200] else 'no'}")
+-    print(f"u-boot version : {ver.decode('ascii', 'replace') if ver else '?'} @ {hex(ver_off) if ver_off else '?'}")
++    print(f"image            : {args.dump}")
++    print(f"size             : {len(data)} bytes ({len(data) // BLOCK_SIZE} x 128 KiB blocks)")
++    print(f"sha256           : {sha256_hex(data)}")
++    print(f"stock sha256     : {STOCK_SHA256} ({'MATCH' if sha256_hex(data) == STOCK_SHA256 else 'differs'})")
++    print(f"bootrom magic    : {'yes' if BOOTROM_HEADER_MAGIC in data[:0x200] else 'no'}")
++    print(f"u-boot version   : {ver.decode('ascii', 'replace') if ver else '?'} @ {hex(ver_off) if ver_off else '?'}")
+     img_len = struct.unpack_from("<I", data, IMAGE_LEN_OFF)[0]
+-    print(f"footer len     : {hex(img_len)} (expected {hex(UBOOT_END)})")
++    print(f"footer len       : {hex(img_len)} (expected {hex(UBOOT_END)})")
++    print(f"stage-2 cave     : {CAVE_OFF:#x}..{CAVE_END:#x} "
++          f"({'FF (free)' if region_all_ff(data, CAVE_OFF, CAVE_SIZE) else 'modified/occupied'})")
+     print()
+     print("layout:")
+     rows = [
+-        ("bootrom+u-boot", 0, UBOOT_END, "stock code; BootROM checksum/verify boundary"),
++        ("bootrom+btl", 0, 0x9C80, "ZXIC first-stage bootloader"),
++        ("u-boot proper", 0x20000, UBOOT_END - 0x20000, "stock U-Boot 2021.01; cave @ 0x20200"),
+         ("free tail", FREE_TAIL_START, FREE_TAIL_END - FREE_TAIL_START, "same erase block as U-Boot tail"),
+-        ("patch-code", PATCH_CODE_OFF, PATCH_CODE_SIZE, "reserved for stage 2 injected zxboot code"),
++        ("legacy-patch", PATCH_CODE_OFF, PATCH_CODE_SIZE, "block 7: unused by stage 2 (not executable)"),
+         ("free", 0x100000, 0x60000, "blocks 8-10"),
+-        ("bootmeta", BOOTMETA_OFF, BOOTMETA_SIZE, "stage 2 boot counter / force-recovery flags"),
+-        ("env", ENV_OFF, ENV_SIZE, "U-Boot env (custom CRC, never patch by hand)"),
++        ("bootmeta", BOOTMETA_OFF, BOOTMETA_SIZE, "block 11: boot counter / recovery flags"),
++        ("env", ENV_OFF, ENV_SIZE, "block 12: U-Boot env (never patch by hand)"),
+         ("zero-reserve", ZERO_RESERVE_OFF, BOOT_SIZE - ZERO_RESERVE_OFF, "all 0x00"),
+     ]
+     for name, off, size, note in rows:
+-        if name == "bootrom+u-boot":
+-            state = "stock"
++        if name in ("bootrom+btl", "u-boot proper"):
++            state = "stock" if sha256_hex(data) == STOCK_SHA256 else "patched/custom"
+         elif name == "env":
+             state = f"{region_nonzero_count(data, off, ENV_SIZE)} non-zero bytes"
+         elif name == "zero-reserve":
+@@ -177,9 +365,11 @@ def cmd_info(args: argparse.Namespace) -> int:
+             state = "FF (free)" if region_all_ff(data, off, size) else "in use"
+         print(f"  {off:#08x}-{off + size:#08x}  {name:<15} {state:<22} {note}")
+     print()
+-    print("stage 2 zxboot hooks (VA base 0x88000000):")
+-    for name, (start, end) in STAGE2_HOOKS.items():
+-        print(f"  {name:<28} VA {UBOOT_VA_BASE + start:#010x}..{UBOOT_VA_BASE + end:#010x}")
++    print("stage-2 hooks (file offsets / VA base 0x88000000):")
++    print(f"  slot_select  @ {HOOK_SLOT_OFF:#08x} / VA {UBOOT_VA_BASE + HOOK_SLOT_OFF:#010x}")
++    print(f"  bootargs     @ {HOOK_BOOTARGS_OFF:#08x} / VA {UBOOT_VA_BASE + HOOK_BOOTARGS_OFF:#010x}")
++    print(f"  injected code @ {CAVE_OFF:#08x}..{CAVE_END:#08x} / VA "
++          f"{UBOOT_VA_BASE + CAVE_OFF:#010x}..{UBOOT_VA_BASE + CAVE_END:#010x}")
+     return 0
+ 
+ 
+@@ -199,7 +389,7 @@ def cmd_parse_bootmeta(args: argparse.Namespace) -> int:
+ 
+ 
+ def cmd_make_bootmeta(args: argparse.Namespace) -> int:
+-    block = pack_bootmeta(args.tries, args.max_tries, args.flags, args.seq)
++    block = pack_bootmeta(args.tries, args.max_tries, args.flags, args.seq, args.size)
+     Path(args.out).write_bytes(block)
+     print(f"wrote {args.out}: {len(block)} bytes, tries={args.tries}/{args.max_tries} "
+           f"flags={args.flags:#x} seq={args.seq}")
+@@ -209,13 +399,12 @@ def cmd_make_bootmeta(args: argparse.Namespace) -> int:
+ 
+ def cmd_test_version(args: argparse.Namespace) -> int:
+     data = load_boot(Path(args.dump))
+-    old = data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN]
+-    if not old.startswith(b"SGUV") or not old.endswith(b"7"):
++    old = bytes(data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN])
++    if old != VERSION_STOCK:
+         die(f"unexpected version bytes at {VERSION_STRING_OFF:#x}: {old!r}")
+-    new = old[:-1] + b"8"
+-    data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN] = new
++    data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN] = VERSION_STAGE2
+     Path(args.out).write_bytes(data)
+-    print(f"test patch: {old.decode()} -> {new.decode()} at {VERSION_STRING_OFF:#x}")
++    print(f"test patch: {old.decode()} -> {VERSION_STAGE2.decode()} at {VERSION_STRING_OFF:#x}")
+     print(f"wrote {args.out} (sha256 {sha256_hex(data)})")
+     print()
+     print("WARNING: this only changes the U-Boot banner string. Before writing it")
+@@ -224,13 +413,64 @@ def cmd_test_version(args: argparse.Namespace) -> int:
+     return 0
+ 
+ 
++def cmd_stage2(args: argparse.Namespace) -> int:
++    data = load_boot(Path(args.dump))
++    blob, symbols = load_stage2_assets(Path(args.blob), Path(args.map))
++    apply_stage2(data, blob, symbols)
++    Path(args.out).write_bytes(data)
++    print(f"applied stage-2 zxboot patch: blob {len(blob)} bytes @ {CAVE_OFF:#x}")
++    print(f"  hook slot_select @ {HOOK_SLOT_OFF:#x} -> {CAVE_OFF + symbols['hook_slot']:#x} "
++          f"({data[HOOK_SLOT_OFF:HOOK_SLOT_OFF + 4].hex()})")
++    print(f"  hook bootargs    @ {HOOK_BOOTARGS_OFF:#x} -> {CAVE_OFF + symbols['hook_bootargs']:#x} "
++          f"({data[HOOK_BOOTARGS_OFF:HOOK_BOOTARGS_OFF + 4].hex()})")
++    print(f"  version marker   : {VERSION_STOCK.decode()} -> {VERSION_STAGE2.decode()}")
++    print(f"wrote {args.out}: {len(data)} bytes, sha256 {sha256_hex(data)}")
++    for blk in (1, 3, 6):
++        print(f"  changed NAND erase block {blk} @ {blk * BLOCK_SIZE:#x}")
++    return 0
++
++
++def cmd_verify_stage2(args: argparse.Namespace) -> int:
++    data = load_boot(Path(args.dump))
++    blob, symbols = load_stage2_assets(Path(args.blob), Path(args.map))
++    ok = True
++    if bytes(data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN]) != VERSION_STAGE2:
++        print("FAIL: version marker is not SGUV2.0.0B08")
++        ok = False
++    if bytes(data[CAVE_OFF : CAVE_OFF + len(blob)]) != blob:
++        print("FAIL: cave blob differs from zxboot_stage2.bin")
++        ok = False
++    if not region_all_ff(data, CAVE_OFF + len(blob), CAVE_SIZE - len(blob)):
++        print("FAIL: cave tail is not FF")
++        ok = False
++    expect_slot = encode_bl(HOOK_SLOT_OFF, CAVE_OFF + symbols["hook_slot"])
++    expect_bargs = encode_bl(HOOK_BOOTARGS_OFF, CAVE_OFF + symbols["hook_bootargs"])
++    if bytes(data[HOOK_SLOT_OFF : HOOK_SLOT_OFF + 4]) != expect_slot:
++        print("FAIL: slot hook instruction mismatch")
++        ok = False
++    if bytes(data[HOOK_BOOTARGS_OFF : HOOK_BOOTARGS_OFF + 4]) != expect_bargs:
++        print("FAIL: bootargs hook instruction mismatch")
++        ok = False
++    if ok:
++        print(f"OK: {args.dump} matches stage-2 zxboot patch (sha256 {sha256_hex(data)})")
++        return 0
++    return 1
++
++
++def cmd_build_blob(args: argparse.Namespace) -> int:
++    extract_text(Path(args.obj), Path(args.out_bin), Path(args.out_map))
++    return 0
++
++
+ def cmd_compose(args: argparse.Namespace) -> int:
+     data = load_boot(Path(args.dump))
+ 
+     if args.version_test:
+         old = bytes(data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN])
+-        data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN] = old[:-1] + b"8"
+-        print(f"applied version test patch: {old.decode()} -> {data[VERSION_STRING_OFF:VERSION_STRING_OFF + VERSION_STRING_LEN].decode()}")
++        if old != VERSION_STOCK:
++            die("version-test requires stock SGUV2.0.0B07 dump")
++        data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN] = VERSION_STAGE2
++        print(f"applied version test patch: {old.decode()} -> {VERSION_STAGE2.decode()}")
+ 
+     if args.patch_code:
+         blob = Path(args.patch_code).read_bytes()
+@@ -239,7 +479,7 @@ def cmd_compose(args: argparse.Namespace) -> int:
+         if not all(b == 0xFF for b in data[PATCH_CODE_OFF : PATCH_CODE_OFF + PATCH_CODE_SIZE]):
+             die(f"patch-code region {PATCH_CODE_OFF:#x} is not free in dump")
+         data[PATCH_CODE_OFF : PATCH_CODE_OFF + len(blob)] = blob
+-        print(f"installed patch-code blob ({len(blob)} bytes) at {PATCH_CODE_OFF:#x}")
++        print(f"installed legacy patch-code blob ({len(blob)} bytes) at {PATCH_CODE_OFF:#x} (unused by stage 2)")
+ 
+     if args.bootmeta:
+         meta = Path(args.bootmeta).read_bytes()
+@@ -266,12 +506,14 @@ def build_parser() -> argparse.ArgumentParser:
+     s.add_argument("dump")
+     s.set_defaults(func=cmd_info)
+ 
+-    s = sub.add_parser("make-bootmeta", help="generate a 128 KiB bootmeta block")
++    s = sub.add_parser("make-bootmeta", help="generate a bootmeta image (default 128 KiB block)")
+     s.add_argument("--out", required=True)
+     s.add_argument("--tries", type=int, default=0)
+     s.add_argument("--max-tries", type=int, default=3)
+     s.add_argument("--flags", type=lambda x: int(x, 0), default=0)
+     s.add_argument("--seq", type=int, default=0)
++    s.add_argument("--size", type=lambda x: int(x, 0), default=BOOTMETA_SIZE,
++                   help="output size in bytes (use 0x800 for the NAND page image)")
+     s.set_defaults(func=cmd_make_bootmeta)
+ 
+     s = sub.add_parser("parse-bootmeta", help="decode and verify a bootmeta block")
+@@ -283,11 +525,30 @@ def build_parser() -> argparse.ArgumentParser:
+     s.add_argument("out")
+     s.set_defaults(func=cmd_test_version)
+ 
++    s = sub.add_parser("build-blob", help="extract/resolve flat code blob from stage2 ELF object")
++    s.add_argument("obj")
++    s.add_argument("out_bin")
++    s.add_argument("out_map")
++    s.set_defaults(func=cmd_build_blob)
++
++    s = sub.add_parser("stage2", help="apply stage-2 cave hooks to a stock 2 MiB boot dump")
++    s.add_argument("dump")
++    s.add_argument("out")
++    s.add_argument("--blob", default=str(DEFAULT_BLOB))
++    s.add_argument("--map", default=str(DEFAULT_MAP))
++    s.set_defaults(func=cmd_stage2)
++
++    s = sub.add_parser("verify-stage2", help="verify a stage-2 patched boot image")
++    s.add_argument("dump")
++    s.add_argument("--blob", default=str(DEFAULT_BLOB))
++    s.add_argument("--map", default=str(DEFAULT_MAP))
++    s.set_defaults(func=cmd_verify_stage2)
++
+     s = sub.add_parser("compose", help="compose a 2 MiB boot image with optional blobs")
+     s.add_argument("dump")
+     s.add_argument("--out", required=True)
+     s.add_argument("--version-test", action="store_true")
+-    s.add_argument("--patch-code", help="raw code blob for block 7 (<= 128 KiB)")
++    s.add_argument("--patch-code", help="legacy raw code blob for block 7 (unused by stage 2)")
+     s.add_argument("--bootmeta", help="128 KiB bootmeta block for block 11")
+     s.set_defaults(func=cmd_compose)
+     return p
+@@ -299,4 +560,4 @@ def main() -> int:
+ 
+ 
+ if __name__ == "__main__":
+-    raise SystemExit(main())
+\ No newline at end of file
++    raise SystemExit(main())
+diff --git a/target/linux/zte/sg350h-recovery/zxboot_stage2.S b/target/linux/zte/sg350h-recovery/zxboot_stage2.S
+new file mode 100644
+index 00000000..bbdcc1bc
+--- /dev/null
++++ b/target/linux/zte/sg350h-recovery/zxboot_stage2.S
+@@ -0,0 +1,262 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// SG350H zxboot stage-2 recovery hooks.
++// Linked as an in-place patch inside U-Boot's 0x20000..0x20800 FF padding
++// (linear VA 0x88020200..0x88020800 in the analysis address space).
++// All external calls use section-relative absolute expressions, resolved by
++// the build script to PC-relative BL instructions.
++
++.set CAVE_LIN,      0x88020200
++.set mtd_read_off,  0x88068300 - CAVE_LIN
++.set mtd_write_off, 0x88068388 - CAVE_LIN
++.set run_cmd_off,   0x88032054 - CAVE_LIN
++.set crc32_off,     0x8808284c - CAVE_LIN
++.set memset_off,    0x88083f0c - CAVE_LIN
++.set strlen_off,    0x88083e30 - CAVE_LIN
++.set strcpy_off,    0x88083d44 - CAVE_LIN
++.set printf_off,    0x880852a8 - CAVE_LIN
++
++.text
++.global hook_slot
++.global hook_bootargs
++
++// Replaces zxboot main instruction at file 0x620dc: ldr x22,[x29,#0x90]
++// Reads bootmeta, checks RESET key (gpio0.0 active low), selects slot 0
++// (recovery) or 1 (normal), maintains boot tries, then restores x22.
++hook_slot:
++	sub	sp, sp, #0x900
++	stp	x19, x21, [sp, #0x00]
++	stp	x23, x24, [sp, #0x10]
++	stp	x25, x26, [sp, #0x20]
++	str	x30, [sp, #0x30]
++
++	add	x19, sp, #0x80
++
++	adr	x0, str_boot
++	movz	w1, #0x16, lsl #16
++	mov	w2, #0x40
++	mov	x3, x19
++	bl	(mtd_read_off - .)
++	cbnz	w0, .Lmeta_invalid
++
++	ldr	w0, [x19]
++	movz	w1, #0x4753
++	movk	w1, #0x4352, lsl #16
++	cmp	w0, w1
++	b.ne	.Lmeta_invalid
++
++	ldrh	w0, [x19, #4]
++	cmp	w0, #1
++	b.ne	.Lmeta_invalid
++	ldrh	w0, [x19, #6]
++	cmp	w0, #1
++	b.lo	.Lmeta_invalid
++	cmp	w0, #10
++	b.hi	.Lmeta_invalid
++
++	mov	w0, #0
++	mov	x1, x19
++	mov	w2, #0x1c
++	bl	(crc32_off - .)
++	ldr	w1, [x19, #0x1c]
++	cmp	w0, w1
++	b.ne	.Lmeta_invalid
++	mov	w21, #1
++	b	.Lmeta_ok
++
++.Lmeta_invalid:
++	mov	w21, #0
++	movz	w0, #0x4753
++	movk	w0, #0x4352, lsl #16
++	str	w0, [x19]
++	mov	w0, #1
++	strh	w0, [x19, #4]
++	mov	w0, #3
++	strh	w0, [x19, #6]
++	str	wzr, [x19, #8]
++	str	wzr, [x19, #0xc]
++	mov	w0, #1
++	str	w0, [x19, #0x10]
++	str	wzr, [x19, #0x14]
++	str	wzr, [x19, #0x18]
++
++.Lmeta_ok:
++	bl	.Lcheck_reset
++	mov	w22, w0
++	mov	w23, #0
++	cbz	w22, .Lcheck_meta
++	b	.Lrecover_clear
++
++.Lcheck_meta:
++	cbz	w21, .Lnormal_newmeta
++	ldr	w0, [x19, #0xc]
++	tst	w0, #3
++	b.ne	.Lrecover_clear
++	ldr	w0, [x19, #8]
++	ldrh	w1, [x19, #6]
++	cmp	w0, w1
++	b.hs	.Lrecover_clear
++
++	add	w0, w0, #1
++	str	w0, [x19, #8]
++	ldr	w0, [x19, #0x10]
++	add	w0, w0, #1
++	str	w0, [x19, #0x10]
++	bl	.Lupdate_crc
++	add	x0, sp, #0x100
++	bl	.Lwrite_meta
++	mov	w23, #0
++	b	.Ldecided
++
++.Lnormal_newmeta:
++	mov	w0, #1
++	str	w0, [x19, #8]
++	str	w0, [x19, #0x10]
++	bl	.Lupdate_crc
++	add	x0, sp, #0x100
++	bl	.Lwrite_meta
++	mov	w23, #0
++	b	.Ldecided
++
++.Lrecover_clear:
++	cbz	w21, .Ldecided_recover
++	str	wzr, [x19, #8]
++	str	wzr, [x19, #0xc]
++	ldr	w0, [x19, #0x10]
++	add	w0, w0, #1
++	str	w0, [x19, #0x10]
++	bl	.Lupdate_crc
++	add	x0, sp, #0x100
++	bl	.Lwrite_meta
++.Ldecided_recover:
++	mov	w23, #1
++
++.Ldecided:
++	eor	w20, w23, #1
++	adr	x0, str_log_slot
++	mov	w1, w20
++	mov	w2, w22
++	mov	w3, w21
++	bl	(printf_off - .)
++
++	ldr	x22, [x29, #0x90]
++	ldr	x30, [sp, #0x30]
++	ldp	x25, x26, [sp, #0x20]
++	ldp	x23, x24, [sp, #0x10]
++	ldp	x19, x21, [sp, #0x00]
++	add	sp, sp, #0x900
++	ret
++
++// Save updated bootmeta (x19) to NAND block 11 using a 2048-byte page buffer.
++// x0 = page buffer (0x800 bytes, 16-byte aligned).
++.Lwrite_meta:
++	sub	sp, sp, #0x20
++	stp	x30, x0, [sp]
++	mov	w1, #0xff
++	mov	x2, #0x800
++	bl	(memset_off - .)
++	ldr	x0, [sp, #8]
++	ldp	x1, x2, [x19]
++	stp	x1, x2, [x0]
++	ldp	x1, x2, [x19, #0x10]
++	stp	x1, x2, [x0, #0x10]
++
++	adr	x0, str_cmd_erase
++	mov	w1, #0
++	bl	(run_cmd_off - .)
++	cbnz	w0, .Lwrite_done
++
++	adr	x0, str_boot
++	movz	w1, #0x16, lsl #16
++	mov	w2, #0x800
++	ldr	x3, [sp, #8]
++	bl	(mtd_write_off - .)
++
++.Lwrite_done:
++	ldp	x30, x0, [sp]
++	add	sp, sp, #0x20
++	ret
++
++.Lupdate_crc:
++	sub	sp, sp, #0x10
++	str	x30, [sp]
++	mov	w0, #0
++	mov	x1, x19
++	mov	w2, #0x1c
++	bl	(crc32_off - .)
++	str	w0, [x19, #0x1c]
++	ldr	x30, [sp]
++	add	sp, sp, #0x10
++	ret
++
++// Returns 1 if RESET (gpio0.0, active low) is held after ~200ms debounce.
++.Lcheck_reset:
++	// Force p0-14 (gpio0.0) mux to GPIO function 1, bits [30:29] of
++	// pinctrl bank0 register at 0x10e20000.
++	movz	x1, #0x10e2, lsl #16
++	ldr	w2, [x1]
++	movz	w3, #0x6000, lsl #16
++	bic	w2, w2, w3
++	movz	w3, #0x2000, lsl #16
++	orr	w2, w2, w3
++	str	w2, [x1]
++
++	// gpio0 at 0x10d10000: direction input (bit0=0), then sample DATA.
++	movz	x1, #0x10d1, lsl #16
++	ldrh	w2, [x1]
++	mov	w3, #1
++	bic	w2, w2, w3
++	strh	w2, [x1]
++	ldrh	w2, [x1, #0x14]
++	tbnz	w2, #0, .Lnot_pressed
++
++	mrs	x4, cntfrq_el0
++	mrs	x5, cntpct_el0
++	mov	x6, #5
++	udiv	x4, x4, x6
++	cbz	x4, .Lnot_pressed
++	add	x4, x5, x4
++.Lwait_loop:
++	mrs	x5, cntpct_el0
++	cmp	x5, x4
++	b.lo	.Lwait_loop
++	ldrh	w2, [x1, #0x14]
++	tbnz	w2, #0, .Lnot_pressed
++	mov	w0, #1
++	ret
++.Lnot_pressed:
++	mov	w0, #0
++	ret
++
++// Replaces zxboot main instruction at file 0x624b4: add x1,x29,#0x100
++// Appends sg350h.recovery=1 when booting kernel0, preserving original x0
++// (ADRP page base for the stock printf format string) and x1 update.
++hook_bootargs:
++	sub	sp, sp, #0x30
++	stp	x30, x0, [sp, #0x00]
++	str	x19, [sp, #0x10]
++	cbnz	w20, .Lba_skip
++	add	x0, x29, #0x100
++	bl	(strlen_off - .)
++	mov	x19, x0
++	cmp	x19, #0xec
++	b.hi	.Lba_skip
++	add	x0, x29, #0x100
++	add	x0, x0, x19
++	adr	x1, str_recovery_arg
++	bl	(strcpy_off - .)
++.Lba_skip:
++	ldr	x19, [sp, #0x10]
++	ldp	x30, x0, [sp, #0x00]
++	add	sp, sp, #0x30
++	add	x1, x29, #0x100
++	ret
++
++.balign 4
++str_boot:
++	.asciz "boot"
++str_cmd_erase:
++	.asciz "mtd erase boot 0x160000 0x20000"
++str_recovery_arg:
++	.asciz " sg350h.recovery=1 "
++str_log_slot:
++	.asciz "sg350h-recovery: boot kernel%d (reset=%d meta=%d)\n"
+diff --git a/target/linux/zte/sg350h-recovery/zxboot_stage2.bin b/target/linux/zte/sg350h-recovery/zxboot_stage2.bin
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ce89fdde90e1ca06f98eab5332c14d621ebc470
+GIT binary patch
+literal 832
+zcmYjPO=uHA6#ix>VAx{R{t1mVYtmv2C~0jPs1!EsLBZP+?a|$~i(;&$+o0~Lsr8@~
+zgy5b$RVmUfo<xK>SuJ?-(t?7w#NO&jBFbJ8-(*v8Vfemz-<xmVd$TP*wAYw{|96i0
+zK}qqOaRd#nRBL@W`BB+0lxW2`;62;p8uMxja;BmS>+p$DxU=OXz)A%LMN`$?L<CE9
+zMm!esHR6dhmaY;46{Aibk9fs+@RWJhpf2QD3n=DDI|20e5t`(yldq{jXmYQ@H6_O2
+zuBZ?zu}-|3ct5QHh#P?Sha+>E@`#Vc$?Lj;F{(pQO-?<mPgt@px^tHHh~N}?3$t4n
+zZBBj@<Wu93YLZZT^^i}e2FimN?dSs?y^Hi5!`M+>|9hS5<WgT=p1gi5Ftp>y)_HH{
+z2k*}u@V?BK=gfP5O%IxJJqSuuH2;F%n9=<fAFA%~o8MY%*lTk5^+d%`u)6>K8O{Hg
+z9$2dGvnYH^Ef6w)CyFeiJ5pER?EpC~+Icsu8V8hrm|$L$lkXZr-|4n*06KH@Cf)QV
+z<{$*+1+D2YuW;toeiFLicw<Z<rE+W%@(j&KoE>OuZi+mlMlm;;*4<AG`AF^Z*I`<(
+zQQ3bS{rqBx;oT-8>oWEMk)OM*R#E280(m)K*{iIj-SckPbE6AEks-H1?=eq(H#oLe
+z-tu2t^uNd$(6i1IWRp_sq8ZBmc2Rvvn)I1nTr6XuJg?b~wQOs0t7RXKjA!X1GAa?;
+z@~um`?Cpz=J-2w@cHGGk4PofQQD`DOTC$yc_TAxmE$!ILc6pN6f?c)<&#U+coGu0h
+
+literal 0
+HcmV?d00001
+
+diff --git a/target/linux/zte/sg350h-recovery/zxboot_stage2.json b/target/linux/zte/sg350h-recovery/zxboot_stage2.json
+new file mode 100644
+index 00000000..b11367ea
+--- /dev/null
++++ b/target/linux/zte/sg350h-recovery/zxboot_stage2.json
+@@ -0,0 +1,19 @@
++{
++  "$d": 724,
++  "$x": 0,
++  "CAVE_LIN": 2281832960,
++  "crc32_off": 403020,
++  "hook_bootargs": 652,
++  "hook_slot": 0,
++  "memset_off": 408844,
++  "mtd_read_off": 295168,
++  "mtd_write_off": 295304,
++  "printf_off": 413864,
++  "run_cmd_off": 73300,
++  "str_boot": 724,
++  "str_cmd_erase": 729,
++  "str_log_slot": 781,
++  "str_recovery_arg": 761,
++  "strcpy_off": 408388,
++  "strlen_off": 408624
++}
+diff --git a/target/linux/zte/zx279133/base-files/etc/init.d/sg350h-boot-ok b/target/linux/zte/zx279133/base-files/etc/init.d/sg350h-boot-ok
+new file mode 100755
+index 00000000..a07c128a
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/etc/init.d/sg350h-boot-ok
+@@ -0,0 +1,22 @@
++#!/bin/sh /etc/rc.common
++# SPDX-License-Identifier: GPL-2.0-only
++# Reset the patched zxboot boot counter once the normal userspace has stayed
++# up for 30 seconds. Runs only on a normal (non-initramfs) SG350H boot.
++
++START=99
++
++. /usr/share/sg350h-recovery/common.sh
++
++start() {
++	sg350h_board_match || return 0
++	sg350h_is_initramfs && return 0
++
++	(
++		sleep 30
++		if sg350h_bootmeta_clear; then
++			logger -t sg350h-boot-ok "bootmeta tries cleared after 30s uptime"
++		else
++			logger -t sg350h-boot-ok "failed to clear bootmeta"
++		fi
++	) >/dev/null 2>&1 &
++}
+diff --git a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/bootmeta-clear.bin b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/bootmeta-clear.bin
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d868023e5cd3cbba843246aa643d882064a6e66
+GIT binary patch
+literal 2048
+qcmWG`4{~N?U}nGuOlB@W`F|9QhQMeDjE2By2#kinXb23u5C8!Fh1>c7
+
+literal 0
+HcmV?d00001
+
+diff --git a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh
+index 066c6c20..192b784d 100644
+--- a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh
++++ b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh
+@@ -41,4 +41,64 @@ sg350h_is_recovery() {
+ sg350h_kv() {
+ 	local key="$1" file="$2"
+ 	awk -v k="$key" 'index($0, k "=") == 1 { sub("^[^=]*=", ""); print; exit }' "$file" 2>/dev/null
+-}
+\ No newline at end of file
++}
++
++SG350H_BOOTMETA_OFF=0x160000
++SG350H_BOOTMETA_IMG="$SG350H_RECOVERY_DIR/bootmeta-clear.bin"
++
++# Find MTD partition index by kernel label, e.g. sg350h_mtd_index recovery.
++sg350h_mtd_index() {
++	local want="$1" d
++	for d in /sys/class/mtd/mtd[0-9]*; do
++		[ -r "$d/name" ] || continue
++		if [ "$(cat "$d/name" 2>/dev/null)" = "$want" ]; then
++			echo "${d##*/mtd}"
++			return 0
++		fi
++	done
++	return 1
++}
++
++# Write a zeroed bootmeta page (tries=0, flags=0, max_tries=3, valid CRC) to
++# block 11 of the boot partition. Only block 11 is erased; U-Boot env block 12
++# is never touched. Returns non-zero on any tool/erase/write failure.
++sg350h_bootmeta_clear() {
++	local idx dev img flash_erase_cmd nandwrite_cmd
++
++	idx="$(sg350h_mtd_index boot)" || {
++		echo "sg350h_bootmeta_clear: boot MTD partition not found" >&2
++		return 1
++	}
++	dev="/dev/mtd${idx}"
++	img="$SG350H_BOOTMETA_IMG"
++	[ -c "$dev" ] || {
++		echo "sg350h_bootmeta_clear: $dev missing" >&2
++		return 1
++	}
++	[ -s "$img" ] || {
++		echo "sg350h_bootmeta_clear: $img missing" >&2
++		return 1
++	}
++	flash_erase_cmd="$(command -v flash_erase 2>/dev/null || echo /usr/sbin/flash_erase)"
++	nandwrite_cmd="$(command -v nandwrite 2>/dev/null || echo /usr/sbin/nandwrite)"
++	[ -x "$flash_erase_cmd" ] || {
++		echo "sg350h_bootmeta_clear: flash_erase not found" >&2
++		return 1
++	}
++	[ -x "$nandwrite_cmd" ] || {
++		echo "sg350h_bootmeta_clear: nandwrite not found" >&2
++		return 1
++	}
++
++	# flash_erase <dev> <start offset> <erase block count>
++	if ! "$flash_erase_cmd" "$dev" "$SG350H_BOOTMETA_OFF" 1 >/dev/null 2>&1; then
++		echo "sg350h_bootmeta_clear: erase block 11 failed on $dev" >&2
++		return 1
++	fi
++	if ! "$nandwrite_cmd" -p -s "$SG350H_BOOTMETA_OFF" "$dev" "$img" >/dev/null 2>&1; then
++		echo "sg350h_bootmeta_clear: write clear bootmeta failed on $dev" >&2
++		return 1
++	fi
++	sync
++	return 0
++}
+diff --git a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh
+index bb74d33c..364f73ab 100755
+--- a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh
++++ b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh
+@@ -50,7 +50,14 @@ if [ "$RC" -ne 0 ]; then
+ 	exit "$RC"
+ fi
+ 
+-log "flash completed successfully, syncing and rebooting in 2s"
++log "flash completed successfully; clearing zxboot bootmeta boot counter"
++if sg350h_bootmeta_clear; then
++	log "bootmeta cleared (next boot starts with tries=0)"
++else
++	log "WARNING: failed to clear bootmeta; patched zxboot will fall back to recovery after max tries"
++fi
++
++log "syncing and rebooting in 2s"
+ sync
+ sleep 2
+ log "=== rebooting ==="
+diff --git a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/install.sh b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/install.sh
+new file mode 100755
+index 00000000..62ef18cc
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/install.sh
+@@ -0,0 +1,188 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Install the SG350H stage-2 recovery slot / patched zxboot from an initramfs.
++#
++# Initial migration to the 179 MiB UBI layout MUST be performed from a RAM
++# initramfs (e.g. TFTP-booted ZWRT initramfs.itb) so the old 211 MiB UBI and
++# kernel0 can be replaced safely. After flashing recovery + boot here, run
++# `sysupgrade -n <new-sysupgrade.bin>` to write kernel1 and rebuild the 179 MiB
++# UBI, then reboot.
++#
++# Writing the boot partition rewrites the only copy of zxboot; a power loss
++# during those block writes needs serial/BTL recovery. Do not interrupt it.
++
++PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
++
++. /usr/share/sg350h-recovery/common.sh
++. /lib/functions.sh
++. /lib/upgrade/common.sh
++. /lib/upgrade/platform.sh
++
++BOOT_IMG_SIZE=2097152
++BOOT_IMG_MAGIC="0001ZXIC"
++BOOT_IMG_VERSION="SGUV2.0.0B08"
++# Stage-2 markers: first instruction of the injected cave blob (`sub sp, sp, #0x900`)
++# and the two hook branch words at 0x620dc / 0x624b4 (keep in sync with zxboot_stage2.S).
++BOOT_IMG_CAVE_HEX="ff0324d1"
++BOOT_IMG_HOOK1_HEX="49f8fe97"
++BOOT_IMG_HOOK2_HEX="f6f7fe97"
++
++usage() {
++	cat <<-'USAGE'
++	Usage: install.sh --recovery <recovery-kernel0.bin> [--boot <boot-patched-2m.bin>]
++
++	  --recovery FILE  Pure-FIT 32 MiB recovery slot image for the "recovery"
++	                   MTD partition (kernel0).
++	  --boot FILE      Stage-2 patched 2 MiB boot image (SGUV2.0.0B08).
++	                   Only accepted while running from an initramfs; rewrites
++	                   boot erase blocks 1, 3 and 6 and clears bootmeta.
++
++	Run from a TFTP-booted initramfs for the first migration, then run:
++	  sysupgrade -n <sysupgrade.bin>
++	to create the 179 MiB UBI and reboot.
++	USAGE
++}
++
++die() {
++	echo "error: $*" >&2
++	exit 1
++}
++
++validate_recovery_img() {
++	local img="$1" size idx cap
++
++	[ -f "$img" ] || die "recovery image not found: $img"
++	size="$(wc -c < "$img" 2>/dev/null | tr -d ' ')"
++	[ -n "$size" ] && [ "$size" -ge 512 ] || die "recovery image too small"
++	idx="$(sg350h_mtd_index recovery)" || die "recovery MTD partition missing (old DTS? boot new initramfs first)"
++	cap="$(cat "/sys/class/mtd/mtd${idx}/size" 2>/dev/null)"
++	[ -n "$cap" ] && [ "$size" -le "$cap" ] || die "recovery image ($size) exceeds partition ($cap)"
++	zte_onu_check_kernel_slot "$img" || die "recovery image failed pure-FIT kernel-slot validation"
++}
++
++hex4() {
++	dd if="$1" bs=1 skip=$(( $2 )) count=4 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"'
++}
++
++validate_boot_img() {
++	local img="$1" size magic ver cave hook1 hook2
++
++	[ -f "$img" ] || die "boot image not found: $img"
++	size="$(wc -c < "$img" 2>/dev/null | tr -d ' ')"
++	[ "$size" = "$BOOT_IMG_SIZE" ] || die "boot image must be $BOOT_IMG_SIZE bytes, got $size"
++	magic="$(dd if="$img" bs=1 skip=128 count=8 2>/dev/null)"
++	[ "$magic" = "$BOOT_IMG_MAGIC" ] || die "boot image missing ZXIC BootROM magic"
++	ver="$(dd if="$img" bs=1 skip=$((0xd1600)) count=12 2>/dev/null)"
++	[ "$ver" = "$BOOT_IMG_VERSION" ] || die "boot image is not stage-2 patched ($BOOT_IMG_VERSION)"
++	cave="$(hex4 "$img" 0x20200)"
++	[ "$cave" = "$BOOT_IMG_CAVE_HEX" ] || die "boot image cave marker mismatch"
++	hook1="$(hex4 "$img" 0x620dc)"
++	[ "$hook1" = "$BOOT_IMG_HOOK1_HEX" ] || die "boot image slot hook mismatch"
++	hook2="$(hex4 "$img" 0x624b4)"
++	[ "$hook2" = "$BOOT_IMG_HOOK2_HEX" ] || die "boot image bootargs hook mismatch"
++}
++
++flash_recovery_partition() {
++	local img="$1" idx dev
++
++	idx="$(sg350h_mtd_index recovery)" || { echo "error: recovery MTD partition missing" >&2; return 1; }
++	dev="/dev/mtd${idx}"
++	[ -c "$dev" ] || { echo "error: $dev missing" >&2; return 1; }
++
++	echo "erasing recovery partition ($dev) ..."
++	flash_erase "$dev" 0 0 || return 1
++	echo "writing recovery slot image ($(wc -c < "$img" | tr -d ' ') bytes) ..."
++	nandwrite -p "$dev" "$img" || return 1
++	sync
++}
++
++# The stage-2 patch only changes erase blocks 1 (cave), 3 (hooks) and 6
++# (version marker). Keep block 0 (BootROM header + BTL) and all other blocks
++# untouched to reduce risk and write time.
++flash_boot_changed_blocks() {
++	local img="$1" idx dev blk tmp
++
++	idx="$(sg350h_mtd_index boot)" || { echo "error: boot MTD partition missing" >&2; return 1; }
++	dev="/dev/mtd${idx}"
++	[ -c "$dev" ] || { echo "error: $dev missing" >&2; return 1; }
++	[ "$(cat "/sys/class/mtd/mtd${idx}/erasesize" 2>/dev/null)" = "131072" ] || {
++		echo "error: unexpected boot erasesize" >&2
++		return 1
++	}
++	[ "$(cat "/sys/class/mtd/mtd${idx}/size" 2>/dev/null)" -ge $((0xe0000)) ] || {
++		echo "error: boot partition smaller than 7 erase blocks" >&2
++		return 1
++	}
++
++	for blk in 1 3 6; do
++		tmp="/tmp/sg350h-boot-block${blk}.bin"
++		dd if="$img" of="$tmp" bs=131072 skip="$blk" count=1 2>/dev/null || return 1
++		[ "$(wc -c < "$tmp" | tr -d ' ')" = "131072" ] || return 1
++		echo "erasing boot erase block $blk @ $(printf '0x%x' $((blk * 0x20000))) ..."
++		flash_erase "$dev" $((blk * 0x20000)) 1 || return 1
++		echo "writing boot erase block $blk ..."
++		nandwrite -p -s $((blk * 0x20000)) "$dev" "$tmp" || return 1
++		rm -f "$tmp"
++	done
++	sync
++}
++
++RECOVERY_IMG=""
++BOOT_IMG=""
++
++while [ "$#" -gt 0 ]; do
++	case "$1" in
++		--recovery)
++			[ "$#" -ge 2 ] || die "--recovery needs a file"
++			RECOVERY_IMG="$2"; shift 2 ;;
++		--boot)
++			[ "$#" -ge 2 ] || die "--boot needs a file"
++			BOOT_IMG="$2"; shift 2 ;;
++		-h|--help)
++			usage; exit 0 ;;
++		*)
++			usage >&2; die "unknown argument: $1" ;;
++	esac
++done
++
++sg350h_board_match || die "this installer only supports SG350H (star,sg350h)"
++
++if [ -n "$BOOT_IMG" ]; then
++	sg350h_is_initramfs || die "refusing to rewrite zxboot from a normal boot; TFTP-boot the new initramfs first"
++else
++	[ -n "$RECOVERY_IMG" ] || { usage >&2; exit 1; }
++fi
++[ -n "$RECOVERY_IMG" ] || die "--recovery <file> is required"
++
++command -v flash_erase >/dev/null 2>&1 || [ -x /usr/sbin/flash_erase ] || die "flash_erase missing"
++command -v nandwrite >/dev/null 2>&1 || [ -x /usr/sbin/nandwrite ] || die "nandwrite missing"
++
++# Validate everything before touching NAND.
++validate_recovery_img "$RECOVERY_IMG"
++if [ -n "$BOOT_IMG" ]; then
++	validate_boot_img "$BOOT_IMG"
++fi
++
++echo "=== SG350H stage-2 recovery installer ==="
++echo "mode: $(sg350h_is_initramfs && echo initramfs || echo normal-boot)"
++echo "recovery image: $RECOVERY_IMG"
++[ -n "$BOOT_IMG" ] && echo "boot image: $BOOT_IMG"
++
++flash_recovery_partition "$RECOVERY_IMG" || die "failed to flash recovery partition"
++
++if [ -n "$BOOT_IMG" ]; then
++	echo "WARNING: rewriting zxboot blocks 1/3/6; DO NOT cut power or reboot!"
++	flash_boot_changed_blocks "$BOOT_IMG" || die "failed to flash patched boot image (do not reboot; re-run installer)"
++	if sg350h_bootmeta_clear; then
++		echo "bootmeta cleared (tries=0)"
++	else
++		echo "WARNING: failed to clear bootmeta (patched zxboot will initialize it)" >&2
++	fi
++fi
++
++sync
++echo "=== installation complete ==="
++if [ -n "$BOOT_IMG" ]; then
++	echo "Next: from this initramfs run:  sysupgrade -n <sysupgrade.bin>"
++	echo "That formats the 179 MiB UBI, writes kernel1 and reboots."
++fi

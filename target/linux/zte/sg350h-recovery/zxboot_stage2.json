@@ -1,0 +1,19 @@
+{
+  "$d": 724,
+  "$x": 0,
+  "CAVE_LIN": 2281832960,
+  "crc32_off": 403020,
+  "hook_bootargs": 652,
+  "hook_slot": 0,
+  "memset_off": 408844,
+  "mtd_read_off": 295168,
+  "mtd_write_off": 295304,
+  "printf_off": 413864,
+  "run_cmd_off": 73300,
+  "str_boot": 724,
+  "str_cmd_erase": 729,
+  "str_log_slot": 781,
+  "str_recovery_arg": 761,
+  "strcpy_off": 408388,
+  "strlen_off": 408624
+}

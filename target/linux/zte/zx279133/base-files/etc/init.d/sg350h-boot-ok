@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Reset the patched zxboot boot counter once the normal userspace has stayed
+# up for 30 seconds. Runs only on a normal (non-initramfs) SG350H boot.
+
+START=99
+
+. /usr/share/sg350h-recovery/common.sh
+
+start() {
+	sg350h_board_match || return 0
+	sg350h_is_initramfs && return 0
+
+	(
+		sleep 30
+		if sg350h_bootmeta_clear; then
+			logger -t sg350h-boot-ok "bootmeta tries cleared after 30s uptime"
+		else
+			logger -t sg350h-boot-ok "failed to clear bootmeta"
+		fi
+	) >/dev/null 2>&1 &
+}

@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# Launch the SG350H Web recovery environment when booted from an initramfs
+# on board star,sg350h. The helper itself is a no-op on normal boots and on
+# other zx279133 boards.
+
+START=99
+
+start() {
+	[ -x /usr/share/sg350h-recovery/enter.sh ] || return 0
+	/usr/share/sg350h-recovery/enter.sh
+}

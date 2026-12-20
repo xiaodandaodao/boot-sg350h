@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SG350H 恢复中心</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #121a2e;
+    --panel-2: #18233d;
+    --line: #263558;
+    --text: #e6edf7;
+    --muted: #8ea0bf;
+    --accent: #4c8dff;
+    --accent-2: #28c7a7;
+    --warn: #ffb454;
+    --danger: #ff5d6c;
+    --ok: #3ddc97;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(1200px 600px at 20% -10%, #1b2a4d 0%, var(--bg) 55%) fixed;
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.55;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 28px 18px 48px; }
+  header { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; flex-wrap: wrap; }
+  .logo {
+    width: 44px; height: 44px; border-radius: 12px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 18px; color: #071021;
+    box-shadow: 0 8px 24px rgba(76, 141, 255, .35);
+  }
+  h1 { font-size: 21px; margin: 0; letter-spacing: .3px; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .pill {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(61, 220, 151, .12); color: var(--ok);
+    border: 1px solid rgba(61, 220, 151, .35);
+    border-radius: 999px; padding: 6px 12px; font-size: 13px;
+  }
+  .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+  .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+  .stat .k { color: var(--muted); font-size: 12px; }
+  .stat .v { font-size: 15px; font-weight: 600; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .span2 { grid-column: span 2; }
+  .span3 { grid-column: span 3; }
+
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
+  .card h2 { font-size: 15px; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
+  .step {
+    display: inline-flex; width: 22px; height: 22px; border-radius: 50%;
+    background: var(--accent); color: #061024; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 800;
+  }
+  .hint { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+
+  .drop {
+    border: 2px dashed #34507f; border-radius: 12px; padding: 26px 14px;
+    text-align: center; cursor: pointer; transition: .15s; background: rgba(76, 141, 255, .04);
+  }
+  .drop:hover, .drop.over { border-color: var(--accent); background: rgba(76, 141, 255, .10); }
+  .drop strong { display: block; font-size: 15px; margin-bottom: 4px; }
+  .drop span { color: var(--muted); font-size: 13px; }
+  .drop input { display: none; }
+  .fileinfo { margin-top: 12px; font-size: 13px; color: var(--muted); word-break: break-all; }
+  .fileinfo b { color: var(--text); font-weight: 600; }
+
+  .bar { height: 8px; background: #0a1224; border-radius: 99px; overflow: hidden; margin-top: 12px; display: none; }
+  .bar.show { display: block; }
+  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .15s; }
+
+  .warnbox {
+    background: rgba(255, 180, 84, .08); border: 1px solid rgba(255, 180, 84, .35);
+    color: #ffd9a3; border-radius: 10px; padding: 10px 12px; font-size: 13px; margin-bottom: 14px;
+  }
+  .btn {
+    appearance: none; border: 0; border-radius: 10px; padding: 11px 18px; font-size: 14px;
+    font-weight: 700; cursor: pointer; color: #fff; background: #2c3a5c; transition: .15s;
+  }
+  .btn:hover:not(:disabled) { filter: brightness(1.1); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.primary { background: linear-gradient(135deg, var(--accent), #3b6fe0); }
+  .btn.danger { background: linear-gradient(135deg, #e2485a, #c93b4d); }
+  .btn.ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .grow { flex: 1 1 auto; }
+
+  .logcard { margin-bottom: 16px; }
+  .loghead { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .loghead h2 { margin: 0; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #22304f; color: var(--muted); }
+  .badge.run { background: rgba(76, 141, 255, .18); color: #9fc0ff; }
+  .badge.ok { background: rgba(61, 220, 151, .15); color: var(--ok); }
+  .badge.err { background: rgba(255, 93, 108, .15); color: #ff9aa4; }
+  pre#log {
+    margin: 0; background: #070c18; border: 1px solid #1c2944; border-radius: 10px;
+    padding: 12px 14px; font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color: #bfd0ea; min-height: 130px; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+  }
+
+  footer { color: var(--muted); font-size: 12.5px; text-align: center; margin-top: 22px; }
+  .toast {
+    position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(20px);
+    background: #1c2a48; border: 1px solid var(--line); color: var(--text);
+    padding: 10px 16px; border-radius: 10px; font-size: 13.5px; opacity: 0;
+    transition: .25s; pointer-events: none; max-width: 90vw; box-shadow: 0 12px 32px rgba(0,0,0,.45);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 820px) {
+    .grid { grid-template-columns: repeat(2, 1fr); }
+    .span2, .span3 { grid-column: span 2; }
+    .cols { grid-template-columns: 1fr; }
+    .pill { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo">S</div>
+    <div>
+      <h1>SG350H 恢复中心</h1>
+      <div class="sub">Web Recovery · STAR SG350H · ZX279133</div>
+    </div>
+    <div class="pill"><i></i>恢复模式在线</div>
+  </header>
+
+  <section class="grid">
+    <div class="stat span2"><div class="k">固件版本</div><div class="v" id="st-version">—</div></div>
+    <div class="stat span2"><div class="k">内核</div><div class="v" id="st-kernel">—</div></div>
+    <div class="stat span2"><div class="k">运行时间</div><div class="v" id="st-uptime">—</div></div>
+    <div class="stat span3"><div class="k">可用内存 / 总内存</div><div class="v" id="st-mem">—</div></div>
+    <div class="stat span3"><div class="k">已上传固件</div><div class="v" id="st-fw">未上传</div></div>
+  </section>
+
+  <section class="cols">
+    <div class="card">
+      <h2><span class="step">1</span>选择 sysupgrade 固件</h2>
+      <p class="hint">支持 ZWRT SG350H 的 <code>*-sysupgrade.bin</code>（最大 64 MiB）。上传后会自动计算 SHA-256。</p>
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept=".bin,.itb,application/octet-stream">
+        <strong>点击选择或拖拽固件到此</strong>
+        <span id="drop-sub">也可以直接拖入浏览器窗口</span>
+      </label>
+      <div class="bar" id="up-bar"><i id="up-bar-i"></i></div>
+      <div class="fileinfo" id="up-info">尚未选择文件</div>
+    </div>
+
+    <div class="card">
+      <h2><span class="step">2</span>校验并刷写</h2>
+      <p class="hint">恢复模式会以 <code>sysupgrade -n</code> 覆盖写入 kernel1 + UBI 并自动重启，适合系统损坏时救砖。</p>
+      <div class="warnbox">
+        刷写过程中请勿断电或拔网线。写入完成前设备会持续保持与当前页面的连接，完成后自动重启（约需 2–4 分钟）。
+      </div>
+      <div class="row">
+        <button class="btn primary grow" id="btn-flash" disabled>开始刷写</button>
+        <button class="btn ghost" id="btn-reboot">重启设备</button>
+      </div>
+      <div class="fileinfo" id="flash-info">等待上传固件…</div>
+    </div>
+  </section>
+
+  <section class="card logcard">
+    <div class="loghead">
+      <h2>刷写日志</h2>
+      <span class="badge" id="log-badge">空闲</span>
+      <span class="grow"></span>
+      <button class="btn ghost" id="btn-refresh" style="padding:6px 12px;font-size:13px;">刷新状态</button>
+    </div>
+    <pre id="log">等待开始…</pre>
+  </section>
+
+  <footer>
+    SG350H Recovery · 仅在恢复模式（initramfs）下提供 · 刷写完成后请访问 192.168.1.1
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  var API = 'cgi-bin/recovery';
+  var state = { status: null, flashing: false, uploading: false, uploaded: null, logTimer: null, statusTimer: null, rebooting: false };
+
+  function $(id) { return document.getElementById(id); }
+  function fmtBytes(n) {
+    if (!n && n !== 0) return '—';
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';
+    return (n / 1048576).toFixed(2) + ' MiB';
+  }
+  function fmtUptime(s) {
+    s = Number(s) || 0;
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (h > 0) return h + ' 小时 ' + m + ' 分';
+    if (m > 0) return m + ' 分 ' + sec + ' 秒';
+    return sec + ' 秒';
+  }
+  function toast(msg, ms) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(t._h);
+    t._h = setTimeout(function () { t.classList.remove('show'); }, ms || 2600);
+  }
+  function setBadge(text, cls) {
+    var b = $('log-badge');
+    b.textContent = text;
+    b.className = 'badge' + (cls ? ' ' + cls : '');
+  }
+
+  function refreshStatus() {
+    if (state.rebooting) return;
+    fetch(API + '?action=status', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.error || 'status failed');
+        state.status = j;
+        $('st-version').textContent = j.version || '—';
+        $('st-kernel').textContent = j.kernel || '—';
+        $('st-uptime').textContent = fmtUptime(j.uptime);
+        $('st-mem').textContent = fmtBytes(j.mem_avail_kb * 1024) + ' / ' + fmtBytes(j.mem_total_kb * 1024);
+        if (j.fw && j.fw.exists && !state.uploading && !state.flashing) {
+          $('st-fw').textContent = fmtBytes(j.fw.size) + ' · ' + (j.fw.sha256 || '').slice(0, 12) + '…';
+          if (!state.uploaded) {
+            state.uploaded = j.fw;
+            $('up-info').innerHTML = '已上传：<b>' + fmtBytes(j.fw.size) + '</b><br>SHA-256：<b>' + (j.fw.sha256 || '—') + '</b>';
+            $('flash-info').textContent = '固件已就绪，可以开始刷写。';
+            $('btn-flash').disabled = j.flashing;
+          }
+        } else if (!state.uploading) {
+          $('st-fw').textContent = (j.fw && j.fw.exists) ? (fmtBytes(j.fw.size) + ' · 上传/刷写中') : '未上传';
+        }
+        if (j.flashing && !state.flashing) {
+          state.flashing = true;
+          setBadge('刷写中', 'run');
+          $('flash-info').textContent = '正在刷写，请勿断电…';
+          $('btn-flash').disabled = true;
+          $('btn-reboot').disabled = true;
+          startLogPolling();
+        } else if (!j.flashing && state.flashing) {
+          state.flashing = false;
+          stopLogPolling();
+          pollLogOnce();
+        }
+      })
+      .catch(function () {
+        if (state.flashing || state.rebooting) {
+          onDeviceRebooting();
+        }
+      });
+  }
+
+  function startLogPolling() {
+    stopLogPolling();
+    pollLogOnce();
+    state.logTimer = setInterval(pollLogOnce, 1000);
+  }
+  function stopLogPolling() {
+    if (state.logTimer) { clearInterval(state.logTimer); state.logTimer = null; }
+  }
+  function pollLogOnce() {
+    fetch(API + '?action=log', { cache: 'no-store' })
+      .then(function (r) { return r.text(); })
+      .then(function (txt) {
+        var pre = $('log');
+        var stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+        pre.textContent = txt || '(empty)';
+        if (stick) pre.scrollTop = pre.scrollHeight;
+        if (/flash completed successfully|=== rebooting ===/.test(txt)) {
+          setBadge('已完成，正在重启', 'ok');
+          $('flash-info').textContent = '刷写完成，设备正在重启…';
+          onDeviceRebooting();
+        } else if (/ERROR:|exit code: [1-9]/.test(txt)) {
+          setBadge('失败', 'err');
+          $('flash-info').textContent = '刷写失败，请查看日志。';
+          state.flashing = false;
+          stopLogPolling();
+          $('btn-reboot').disabled = false;
+        } else if (txt && !/^\(no log/.test(txt)) {
+          setBadge('刷写中', 'run');
+        }
+      })
+      .catch(function () { /* device may be rebooting */ });
+  }
+  function onDeviceRebooting() {
+    if (state.rebooting) return;
+    state.rebooting = true;
+    stopLogPolling();
+    setBadge('重启中', 'run');
+    $('flash-info').textContent = '设备正在重启，请稍候…（约 1–3 分钟，正常启动后访问 192.168.1.1）';
+    toast('设备正在重启，页面会自动重试连接', 5000);
+    var tries = 0;
+    var t = setInterval(function () {
+      tries++;
+      fetch(API + '?action=status', { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (j && j.ok) {
+            clearInterval(t);
+            state.rebooting = false;
+            state.flashing = false;
+            setBadge('恢复模式在线', '');
+            toast('恢复模式已重新上线', 3000);
+            refreshStatus();
+          }
+        })
+        .catch(function () {
+          if (tries === 120) { clearInterval(t); state.rebooting = false; }
+        });
+    }, 3000);
+  }
+
+  function handleFile(file) {
+    if (!file) return;
+    if (!/\.(bin|itb)$/i.test(file.name)) {
+      toast('请选择 .bin 或 .itb 固件文件');
+      return;
+    }
+    if (file.size > 64 * 1024 * 1024) {
+      toast('文件超过 64 MiB 上限');
+      return;
+    }
+    if (file.size === 0) { toast('文件为空'); return; }
+    uploadFile(file);
+  }
+
+  function uploadFile(file) {
+    var xhr = new XMLHttpRequest();
+    var bar = $('up-bar'), barI = $('up-bar-i');
+    bar.classList.add('show');
+    barI.style.width = '0%';
+    state.uploading = true;
+    state.uploaded = null;
+    $('btn-flash').disabled = true;
+    $('flash-info').textContent = '正在上传…';
+    $('up-info').innerHTML = '正在上传：<b>' + file.name + '</b>（' + fmtBytes(file.size) + '）';
+    xhr.open('POST', API + '?action=upload', true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = function (e) {
+      if (e.lengthComputable) {
+        var pct = Math.min(100, Math.round(e.loaded / e.total * 100));
+        barI.style.width = pct + '%';
+        $('up-info').innerHTML = '正在上传：<b>' + file.name + '</b>（' + pct + '%）';
+      }
+    };
+    xhr.onload = function () {
+      var j = null;
+      try { j = JSON.parse(xhr.responseText); } catch (e) {}
+      state.uploading = false;
+      if (xhr.status === 200 && j && j.ok) {
+        barI.style.width = '100%';
+        state.uploaded = { size: j.size, sha256: j.sha256, name: file.name };
+        $('up-info').innerHTML = '上传完成：<b>' + file.name + '</b><br>大小：<b>' + fmtBytes(j.size) + '</b><br>SHA-256：<b>' + j.sha256 + '</b>';
+        $('flash-info').textContent = '固件已上传并计算校验值，可以开始刷写。';
+        $('btn-flash').disabled = !!state.flashing;
+        setBadge('就绪', '');
+        toast('固件上传成功');
+      } else {
+        var msg = (j && j.error) || ('HTTP ' + xhr.status);
+        $('up-info').textContent = '上传失败：' + msg;
+        $('flash-info').textContent = '请重新上传固件。';
+        toast('上传失败：' + msg, 4000);
+      }
+      setTimeout(function () { bar.classList.remove('show'); }, 1400);
+    };
+    xhr.onerror = function () {
+      state.uploading = false;
+      $('up-info').textContent = '上传失败：网络连接中断';
+      $('flash-info').textContent = '请重新上传固件。';
+      setTimeout(function () { bar.classList.remove('show'); }, 1400);
+      toast('上传失败：连接中断', 4000);
+    };
+    xhr.send(file);
+  }
+
+  function doFlash() {
+    if (state.uploading) { toast('固件仍在上传，请稍候'); return; }
+    if (!state.uploaded) { toast('请先上传固件'); return; }
+    if (state.flashing || state.rebooting) return;
+    var name = state.uploaded.name || '已上传固件';
+    if (!window.confirm('确认开始刷写？\n\n镜像：' + name + '\n大小：' + fmtBytes(state.uploaded.size) + '\n\n刷写期间请勿断电、勿关闭页面。')) return;
+    $('btn-flash').disabled = true;
+    $('btn-reboot').disabled = true;
+    state.flashing = true;
+    setBadge('准备刷写', 'run');
+    $('flash-info').textContent = '正在启动刷写…';
+    $('log').textContent = '';
+    fetch(API + '?action=flash', { method: 'POST', cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) {
+          state.flashing = false;
+          $('btn-flash').disabled = false;
+          $('btn-reboot').disabled = false;
+          setBadge('失败', 'err');
+          $('flash-info').textContent = '启动刷写失败：' + (j.error || 'unknown');
+          toast('启动刷写失败：' + (j.error || 'unknown'), 4000);
+          return;
+        }
+        startLogPolling();
+      })
+      .catch(function (e) {
+        state.flashing = false;
+        $('btn-flash').disabled = false;
+        $('btn-reboot').disabled = false;
+        setBadge('失败', 'err');
+        $('flash-info').textContent = '启动刷写失败：无法连接恢复服务';
+      });
+  }
+
+  function doReboot() {
+    if (!window.confirm('确认立即重启设备？')) return;
+    fetch(API + '?action=reboot', { method: 'POST', cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j.ok) { toast(j.error || '重启失败', 3500); return; }
+        state.rebooting = true;
+        onDeviceRebooting();
+      })
+      .catch(function () { toast('无法连接恢复服务', 3500); });
+  }
+
+  // Wire up events (the <label> natively opens the file picker on click)
+  $('file').addEventListener('change', function (e) { handleFile(e.target.files[0]); e.target.value = ''; });
+  ['dragenter', 'dragover'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.add('over'); });
+  });
+  ['dragleave', 'drop'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.remove('over'); });
+  });
+  document.addEventListener('drop', function (e) {
+    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) handleFile(f);
+  });
+  $('btn-flash').addEventListener('click', doFlash);
+  $('btn-reboot').addEventListener('click', doReboot);
+  $('btn-refresh').addEventListener('click', function () { refreshStatus(); if (state.flashing) pollLogOnce(); });
+
+  // Boot
+  refreshStatus();
+  state.statusTimer = setInterval(refreshStatus, 2000);
+})();
+</script>
+</body>
+</html>

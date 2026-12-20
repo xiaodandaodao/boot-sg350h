@@ -1,0 +1,1514 @@
+From 5fa8175660c365aa02cd5bb79da748996fddc30d Mon Sep 17 00:00:00 2001
+From: xiaodandaodao <xiaodandaodao@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:36:50 +0800
+Subject: [PATCH 1/2] feat(sg350h): add web recovery framework skeleton
+
+Stage 1 of the SG350H recovery design: initramfs-only runtime that brings up LAN/DHCP and a static uhttpd recovery site (upload sysupgrade.bin, sha256, sysupgrade -n, logs, reboot), plus host-side zxboot patch/bootmeta skeleton and recovery-slot image build. CI now also emits the kernel0 recovery slot image.
+---
+ .github/workflows/zwrt-build-sg350h.yml       |  13 +-
+ docs/sg350h-recovery.md                       | 228 +++++++++
+ target/linux/zte/sg350h-recovery/README.md    |  17 +
+ .../sg350h-recovery/build-recovery-slot.sh    |  39 ++
+ .../linux/zte/sg350h-recovery/zxboot_patch.py | 302 ++++++++++++
+ .../base-files/etc/init.d/sg350h-recovery     |  12 +
+ .../usr/share/sg350h-recovery/common.sh       |  44 ++
+ .../usr/share/sg350h-recovery/enter.sh        |  97 ++++
+ .../usr/share/sg350h-recovery/flash.sh        |  57 +++
+ .../base-files/www/recovery/cgi-bin/recovery  | 131 +++++
+ .../base-files/www/recovery/index.html        | 456 ++++++++++++++++++
+ 11 files changed, 1395 insertions(+), 1 deletion(-)
+ create mode 100644 docs/sg350h-recovery.md
+ create mode 100644 target/linux/zte/sg350h-recovery/README.md
+ create mode 100755 target/linux/zte/sg350h-recovery/build-recovery-slot.sh
+ create mode 100755 target/linux/zte/sg350h-recovery/zxboot_patch.py
+ create mode 100755 target/linux/zte/zx279133/base-files/etc/init.d/sg350h-recovery
+ create mode 100644 target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh
+ create mode 100755 target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/enter.sh
+ create mode 100755 target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh
+ create mode 100755 target/linux/zte/zx279133/base-files/www/recovery/cgi-bin/recovery
+ create mode 100644 target/linux/zte/zx279133/base-files/www/recovery/index.html
+
+diff --git a/.github/workflows/zwrt-build-sg350h.yml b/.github/workflows/zwrt-build-sg350h.yml
+index 58f31b22..263a9240 100644
+--- a/.github/workflows/zwrt-build-sg350h.yml
++++ b/.github/workflows/zwrt-build-sg350h.yml
+@@ -168,6 +168,17 @@ jobs:
+           echo "=== package count ==="
+           wc -l < "$M"
+ 
++      - name: Build recovery slot image (kernel0)
++        run: |
++          set -eu
++          ITB=bin/targets/zte/zx279133/zwrt-zte-zx279133-star_sg350h-initramfs.itb
++          test -f "$ITB" || { echo "::error::initramfs.itb missing (needed for SG350H recovery slot)"; ls -l bin/targets/zte/zx279133/; exit 1; }
++          ./target/linux/zte/sg350h-recovery/build-recovery-slot.sh \
++            "$ITB" \
++            out/zwrt-zte-zx279133-star_sg350h-recovery-kernel0.bin \
++            "SG350H-REC-1"
++          ls -lh out/zwrt-zte-zx279133-star_sg350h-recovery-kernel0.bin
++
+       - name: Collect artifacts
+         run: |
+           set -eu
+@@ -215,7 +226,7 @@ jobs:
+             - **构建时间**：${{ steps.release_meta.outputs.datetime }}
+             - **基线提交**：`${{ env.BASE_SHA }}`（xiaodandaodao/ZWRT `next`）
+             - **构建记录**：GitHub Actions run #${{ github.run_number }} — https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+-            - **固件文件**：sysupgrade.bin / initramfs.itb / manifest / sha256sums
++            - **固件文件**：sysupgrade.bin / initramfs.itb / recovery-kernel0.bin（恢复槽镜像骨架）/ manifest / sha256sums
+ 
+             定制内容：
+             - LAN: lan1 (2.5G) + lan2 -> br-lan，默认 192.168.1.1/24，DHCP 池 100-249
+diff --git a/docs/sg350h-recovery.md b/docs/sg350h-recovery.md
+new file mode 100644
+index 00000000..4b8be4a1
+--- /dev/null
++++ b/docs/sg350h-recovery.md
+@@ -0,0 +1,228 @@
++# SG350H Web 恢复框架（zxboot 极简补丁 + kernel0 initramfs 恢复槽）
++
++状态：**阶段一 · 框架骨架已落地（未构建、未上机、未推送）**
++分支：`sg350h-recovery`（基于 `next`）
++
++目标：在 SG350H（ZX279133 / ZWRT）上实现类似第三方 U-Boot 的「系统损坏也能进 Web 刷机」能力，
++同时尽量不动原厂 zxboot 的核心引导逻辑：
++
++- **原厂 zxboot** 只做极简补丁：上电触发条件命中时改从 `kernel0`（恢复槽，纯 FIT kernel+initramfs）启动，
++  正常启动仍走 `kernel1` + UBI，不引入 mainline U-Boot。
++- **恢复 Linux（initramfs）** 内完成一切重活：LAN 192.168.1.1 + DHCP、静态 Web 页面、
++  上传 `sysupgrade.bin`、SHA-256 校验、校验镜像并刷写 `kernel1 + UBI`、清引导计数、重启。
++
++---
++
++## 1. 总体流程
++
++```
++上电
++  │  zxboot（打过极简补丁）
++  ├─ 触发条件命中？ ── 否 ──► 正常路径：kernel1 (FIT) + UBI (179 MiB) → ZWRT
++  │        │
++  │       是（RESET 键 / bootmeta 失败计数超限 / kernel1 无效）
++  │        ▼
++  └─► kernel0 恢复槽（32 MiB，纯 FIT kernel+initramfs）
++             │
++             ▼
++      恢复 Linux (initramfs, / is rootfs)
++             ├─ /etc/init.d/sg350h-recovery 检测 board=star,sg350h 且为 initramfs
++             ├─ br-lan = lan1+lan2 (fallback 时桥接 lan1..lan4) 192.168.1.1/24
++             ├─ dnsmasq：DHCP 100–249
++             ├─ uhttpd：0.0.0.0:80 → /www/recovery（CGI /cgi-bin/recovery）
++             │
++      浏览器 http://192.168.1.1/
++             ├─ 上传 sysupgrade.bin（/tmp/sg350h-recovery/upload.bin，≤64 MiB）
++             ├─ 服务端 sha256sum，前端展示
++             ├─ 点「开始刷写」→ 后台 flash.sh → sysupgrade -n <img>
++             │     └─ platform.sh：校验 tar/board/kernel slot → 擦写 kernel1 + UBI
++             └─ 成功后 sync → reboot → zxboot 正常槽启动新固件
++```
++
++失败/兜底：
++
++- 恢复槽本身若损坏：设备仍可用原厂 U-Boot 的 `tftpboot` + `bootm`（串口 TTL）刷回或直接在 RAM 启动 initramfs。
++- 正常槽刷写失败：`sysupgrade` 返回非 0 时恢复环境**不重启**，日志留在 Web 页面，可重新上传再刷。
++
++---
++
++## 2. 分区与 boot 区布局
++
++### 2.1 NAND 主分区（现状，阶段二改 DTS 后再缩 UBI）
++
++| 区域 | 偏移/大小 | 现用途 | 恢复框架用途 |
++|---|---|---|---|
++| boot | 0x0 / 2 MiB | ZXIC BootROM 头 + U-Boot 2021.01（SGUV2.0.0B07）+ env | 补丁 zxboot + bootmeta |
++| kernel0 | 0x200000 / 32 MiB | `ubiconcat0`（UBI 一部分） | **恢复槽**：纯 FIT 槽镜像（kernel+initramfs） |
++| kernel1 | 0x2200000 / 32 MiB | ZWRT 正常固件 kernel 槽 | 不变（sysupgrade 写入） |
++| UBI | 现 `ubiconcat0+ubiconcat1` = 211 MiB | rootfs 9.2 MiB + rootfs_data 190.7 MiB | 阶段二缩为 `ubiconcat1` 179 MiB（rootfs_data ≈158 MiB，仍充足） |
++
++现有 ZWRT Release 的 `zwrt-zte-zx279133-star_sg350h-initramfs.itb` 约 15.6 MiB（最新构建 16,344,596 B），
++实测用 `build-recovery-slot.sh` 打包后恢复槽镜像 16,345,088 B（纯 FIT、rootfs_size=0），
++kernel0 扣除 4 个坏块预留（512 KiB）后可用 31.5 MiB，放得下。
++
++### 2.2 boot 分区（2 MiB，128 KiB 擦除块）
++
++| 范围 | 块 | 状态 | 规划 |
++|---|---|---|---|
++| 0x000000–0x0d1630 | 0–6 | BootROM 头 + U-Boot（只读边界） | 不整体重写；补丁字节/代码放独立空闲块 |
++| 0x0d1630–0x0e0000 | 6 尾部 | 空闲（与 U-Boot 尾部同块，不可单独擦写） | 不使用 |
++| 0x0e0000–0x100000 | 7 | 全 0xFF | **patch-code 块**：注入的 zxboot 扩展代码 |
++| 0x100000–0x160000 | 8–10 | 全 0xFF | 预留（未来双 bootmeta 备份等） |
++| 0x160000–0x180000 | 11 | 全 0xFF | **bootmeta 块** |
++| 0x180000–0x1a0000 | 12 | U-Boot env（自定义 CRC） | 不动（`fw_setenv` 不可用） |
++| 0x1a0000–0x200000 | 13–15 | 全 0x00 | 预留 |
++
++### 2.3 bootmeta 结构（块 11，偏移 0x160000，128 KiB）
++
++小端，前 32 字节有效，其余 0xFF 填充：
++
++| 偏移 | 类型 | 字段 | 说明 |
++|---|---|---|---|
++| 0x00 | char[4] | magic | `SGRC` |
++| 0x04 | u16 | version | 1 |
++| 0x06 | u16 | max_tries | 正常槽最大连续尝试次数，默认 3 |
++| 0x08 | u32 | tries | zxboot 每次准备启动正常槽前 +1；正常系统启动完成后清零 |
++| 0x0c | u32 | flags | bit0 `FORCE_RECOVERY`：强制下一次进入恢复槽；bit1 `RECOVERY_REQUEST`：一次性恢复请求 |
++| 0x10 | u32 | seq | 每次更新 +1（防磨损/调试用） |
++| 0x14 | 8 B | reserved | 0 |
++| 0x1c | u32 | crc32 | 覆盖 0x00–0x1b 的 CRC32（IEEE，与 `binascii.crc32` 一致） |
++
++判定逻辑（阶段二写入 zxboot 补丁与正常系统启动脚本）：
++
++1. zxboot 读块 11：magic/CRC 无效 → 当作「无 bootmeta」，按 tries=0 处理，正常启动。
++2. `flags & FORCE_RECOVERY` → 清标志后启动恢复槽（kernel0）。
++3. `tries >= max_tries` → 启动恢复槽，并把 tries 归零。
++4. 否则启动正常槽（kernel1）：先 `tries+1` 写回 bootmeta（擦除块 11 + 写回）。
++5. 正常 ZWRT 启动完成后（阶段二新增 `/etc/init.d/sg350h-boot-ok`）把 tries 清零。
++6. kernel1 槽头/FIT 无效 → 复用原厂已有「switch to kernel%d」回退逻辑切到恢复槽。
++
++---
++
++## 3. zxboot 补丁（阶段二实现，工具先落骨架）
++
++现有 dump 关键事实（详见 `mtd0-boot.bin`）：
++
++- U-Boot 2021.01，版本串 `SGUV2.0.0B07`（文件偏移 0xd1600，12 字节；镜像长度字段在 0xd1624 = 0x000d1630），
++  U-Boot 运行 VA 基址 `0x88000000`（文件偏移 = VA − 0x88000000）。
++- `zxboot` 主流程位于 VA `0x88062000–0x880626b4`（文件偏移 0x62000），与 DK840N zxboot 同源：
++  - 双槽循环、槽头 16 字节魔数 `99999999 44444444 55555555 aaaaaaaa`、header CRC、FIT 解析；
++  - 已有「主槽无效自动切另一槽」逻辑（`switch to kernel%d`）；
++  - 字符串 `find kernel%d flash entry is 0x%x`、`bootm 0x%x%s`、`search kernel%d image failed` 等；
++  - 原厂行为：扫描 kernel0，发现 `UBI#` 跳过并引导 kernel1（DTS 注释已确认）。
++- **关键点**：恢复槽占 kernel0 后必须让 zxboot 正常时优先选 kernel1、触发时才选 kernel0，
++  同时保持既有槽校验与 bootargs/rootfs 拼接逻辑。原厂按什么顺序选槽需在阶段二反汇编确认后定点打补丁。
++- 触发源：
++  - **RESET 键**：gpio0 pin0，active low（DTS `reset` / KEY_RESTART）；上电检测低电平（加简单去抖）→ 恢复槽。
++  - **bootmeta**：见 2.3。
++  - **kernel1 无效**：复用原厂切槽逻辑。
++- 恢复启动时向 bootargs 注入 `sg350h.recovery=1`（本框架 `common.sh` 同时支持 rootfs 挂载类型兜底判断）。
++  注意原厂 zxboot 拼接的 `root=`/`ubi.mtd=` 参数对 initramfs 启动通常无害（initramfs 自带 init），阶段二串口验证。
++- 引导放行验证：BootROM 有 RSA2048 头，非安全启动机可能跳过验签，但**必须先用 1 字节补丁 + 串口实测**确认，
++  严禁直接在真实设备上刷未验证补丁镜像；保持原始 `SG350H-boot-mtd0-20261220.bin` 备份。
++
++阶段二需要交付的二进制补丁点（待反汇编补齐具体指令）：
++
++1. `zxboot` 入口钩子 → 读 bootmeta、检查 RESET 键、决定槽位（0=恢复 / 1=正常）。
++2. 正常槽启动前 `tries+1` 写回 bootmeta（ZXIC NAND 擦写 API，块 11）。
++3. 恢复槽启动时清 FORCE 标志、不改正常槽; 启动参数追加 `sg350h.recovery=1`。
++4. 注入代码放块 7（0x0e0000），通过分支到固定 RAM 地址的 trampoline 或覆盖函数尾部跳转接入，保持原镜像长度字段不变。
++
++---
++
++## 4. 恢复槽镜像
++
++- 输入：ZWRT 构建产物 `zwrt-zte-zx279133-star_sg350h-initramfs.itb`（`CONFIG_TARGET_ROOTFS_INITRAMFS=y`，CI 已开启）。
++- 打包：`target/linux/zte/sg350h-recovery/build-recovery-slot.sh <initramfs.itb> <out.bin> [version]`
++  → 调 `target/linux/zte/mkfw/zte-onu-mkfw.py`，**不带 `-r`**（纯 FIT 槽，rootfs_size=0），
++  `--slot-size 0x2000000 --spare-blocks 4`，产出 0x1e0 厂商头 + FIT 的 kernel0 槽镜像。
++- CI（`.github/workflows/zwrt-build-sg350h.yml`）已新增一步，构建完成后自动在 `out/` 生成
++  `zwrt-zte-zx279133-star_sg350h-recovery-kernel0.bin` 并随 Release 发布。
++
++阶段二 DTS 调整（`zx279133-star-sg350h.dts`，并行/SPI 两套分区都要改）：
++
++- 新增 `recovery` 分区 32 MiB @0x200000（替换 `ubiconcat0`）。
++- `mtd-concat` 只保留 `ubiconcat1`（179 MiB，label 仍为 `ubi`），`reg` 改为 `0x0b300000`。
++- 验证 `platform.sh` 的 `find_mtd_index kernel1/ubi` 仍工作，sysupgrade 正常。
++- 首次安装恢复槽：从正常系统对 `recovery` 分区 `flash_erase` + `nandwrite`（或恢复模式 Web 后续加「更新恢复槽」功能）。
++
++---
++
++## 5. 本阶段已创建的代码（分支 `sg350h-recovery`）
++
++```
++target/linux/zte/zx279133/base-files/
++├── etc/init.d/sg350h-recovery                      # START=99；仅 board=star,sg350h 且 initramfs 时进入
++├── usr/share/sg350h-recovery/
++│   ├── common.sh                                    # 板卡/initramfs 判定等公共函数
++│   ├── enter.sh                                     # 配 LAN/DHCP、防火墙停止、专用 uhttpd
++│   └── flash.sh                                     # 后台 sysupgrade -n + 日志 + reboot
++└── www/recovery/
++    ├── index.html                                   # 恢复 Web 页面（状态/拖拽上传/进度/日志/重启）
++    └── cgi-bin/recovery                             # CGI：status/upload/flash/log/reboot
++
++target/linux/zte/sg350h-recovery/
++├── README.md
++├── zxboot_patch.py                                  # boot dump info / bootmeta 生成解析 / 1 字节测试补丁 / compose
++└── build-recovery-slot.sh                           # initramfs.itb → kernel0 纯 FIT 槽镜像
++
++docs/sg350h-recovery.md                              # 本文档
++.github/workflows/zwrt-build-sg350h.yml              # 新增生成 recovery-kernel0.bin 步骤
++```
++
++正常固件启动时：`sg350h-recovery` 脚本在 `/` 为 overlay 时直接返回，不启动任何服务；仅多占几十 KB rootfs。
++其他 zx279133 机型：`common.sh` 用 `/proc/device-tree/compatible` 精确匹配 `star,sg350h`，不生效。
++
++### 5.1 Web / CGI 接口
++
++| 方法 | URL | 说明 |
++|---|---|---|
++| GET | `/cgi-bin/recovery?action=status` | JSON：版本、内核、内存、uptime、已上传镜像大小/SHA-256、是否刷写中 |
++| POST | `/cgi-bin/recovery?action=upload` | 原始二进制 body（`Content-Length` 必须），上限 64 MiB；可选请求头 `X-SG350H-SHA256` 校验；返回 size+sha256 |
++| POST | `/cgi-bin/recovery?action=flash` | 启动后台 `flash.sh`（立即返回，日志写入 `/tmp/sg350h-recovery/flash.log`） |
++| GET | `/cgi-bin/recovery?action=log` | 最近 200 行刷写日志 |
++| POST | `/cgi-bin/recovery?action=reboot` | 刷写中拒绝；延迟 1s 重启 |
++
++刷写走 ZWRT 现有 `/sbin/sysupgrade -n` → `lib/upgrade/platform.sh` 的
++`zte_zxboot_ubi_do_upgrade`：校验 tar/board 目录、kernel 槽魔数/尺寸/FIT magic，擦写 `kernel1`，再写 UBI。
++恢复环境不保留配置（`-n`），避免从已损坏的系统拉取配置。
++
++---
++
++## 6. 验证步骤
++
++### 阶段一（无需刷写 NAND 的验证）
++
++1. 重新构建固件（CI 或本地）：`CONFIG_TARGET_ROOTFS_INITRAMFS=y`，确认产物含
++   `*-initramfs.itb`、`*-recovery-kernel0.bin`，且 rootfs 中：
++   - `/etc/init.d/sg350h-recovery`（755）
++   - `/usr/share/sg350h-recovery/{enter,flash,common}.sh`
++   - `/www/recovery/index.html`、`/www/recovery/cgi-bin/recovery`（755）
++2. 串口/TTL 下用原厂 U-Boot 的 TFTP 在内存中启动 initramfs（不写 NAND）：
++   `tftpboot 0x... initramfs.itb; bootm`（地址按 U-Boot `loadaddr` 习惯）。
++3. 预期串口出现 `[sg350h-recovery] recovery environment ready`；lan1/lan2 接电脑应拿到 192.168.1.100–249；
++   浏览器打开 `http://192.168.1.1/` 看到恢复中心。
++4. 页面端到端自测：上传 sysupgrade.bin 看 SHA-256、日志；真实刷写留到阶段二恢复槽落盘后测。
++
++### 阶段二（落盘恢复槽与 zxboot 补丁）
++
++1. 1 字节版本补丁镜像先串口验证 BootROM 放行（或先只测非安全启动行为）。
++2. DTS 调整 + `sysupgrade` 回归；把恢复槽写入 kernel0。
++3. 打 zxboot 补丁：RESET 键触发 / bootmeta 计数触发 / kernel1 无效回退；
++   `sg350h-boot-ok` 在正常系统启动后清 tries。
++4. 实测：正常启动→`sysupgrade -n`→重启→正常；拔电/写坏 kernel1→重启自动进恢复 Web→上传原厂 sysupgrade.bin→恢复。
++
++---
++
++## 7. 风险与待优化
++
++- **BootROM 验签/完整性**：改 U-Boot 代码后是否放行需实测；先验证 1 字节改动，再验证块 7 注入代码。
++- **原厂 zxboot 槽选择顺序**：kernel0 变为有效纯 FIT 槽后，默认行为可能变成优先 kernel0；
++  必须完成阶段二补丁后才可以写入恢复槽，**阶段一禁止提前把恢复槽写进 kernel0**。
++- **bootmeta 读写**：`boot` 分区在 Linux DTS 标 read-only（实测 sysfs flags=0x0），阶段二只由 zxboot 读写，
++  Linux 侧清零可由 zxboot 在启动成功标记？或通过 `flash_erase/nandwrite` 实测；块 11 为独立擦除块，安全可擦。
++- **RESET 键去抖/误触发**：阶段二加 200 ms 采样确认；恢复启动后不循环进入（FORCE 清一次）。
++- **Web 安全**：恢复页面无登录，仅监听 LAN；恢复模式下不接 WAN 口（仅 lan1/lan2 桥）。后续可加简单密码。
++- **UBI 缩小**：rootfs_data 从 190.7 MiB → ≈158 MiB，需确认现有 overlay 用量与 sysupgrade 写 UBI 容量检查。
++- **kernel0 恢复槽更新**：后续可在正常系统或恢复 Web 里增加「更新恢复槽」入口。
++- **断电安全**：刷写中断后果与原厂 sysupgrade 相同（kernel1/UBI 损坏），由恢复槽 + RESET 键兜底。
+\ No newline at end of file
+diff --git a/target/linux/zte/sg350h-recovery/README.md b/target/linux/zte/sg350h-recovery/README.md
+new file mode 100644
+index 00000000..20f00e05
+--- /dev/null
++++ b/target/linux/zte/sg350h-recovery/README.md
+@@ -0,0 +1,17 @@
++# SG350H recovery host tools
++
++阶段一工具骨架（离线操作镜像文件，不改设备）：
++
++- `build-recovery-slot.sh <initramfs.itb> <out.bin> [version]`
++  调 `../mkfw/zte-onu-mkfw.py` 把 ZWRT `initramfs.itb` 包成 kernel0 用的纯 FIT 槽镜像
++  （无 `-r`，`--slot-size 0x2000000 --spare-blocks 4`）。
++- `zxboot_patch.py info <mtd0-boot.bin>`
++  打印 boot 2 MiB 布局、版本串、U-Boot 基址/阶段二 hook 地址。
++- `zxboot_patch.py make-bootmeta --out bootmeta.bin [--tries N --max-tries 3 --flags 0x1]`
++- `zxboot_patch.py parse-bootmeta bootmeta.bin`
++- `zxboot_patch.py test-version <mtd0-boot.bin> <out-2m.bin>`
++  1 字节版本串测试补丁（`SGUV2.0.0B07` → `B08`），用于串口验证 BootROM 是否放行修改后的镜像。
++- `zxboot_patch.py compose <mtd0-boot.bin> --out <out-2m.bin> [--version-test] [--bootmeta bootmeta.bin] [--patch-code blob.bin]`
++  组合最终 2 MiB boot 镜像（只往空闲块写；区域非空会拒绝）。
++
++完整设计、分区/bootmeta 规范与阶段二计划见 `docs/sg350h-recovery.md`。
+\ No newline at end of file
+diff --git a/target/linux/zte/sg350h-recovery/build-recovery-slot.sh b/target/linux/zte/sg350h-recovery/build-recovery-slot.sh
+new file mode 100755
+index 00000000..1e45a827
+--- /dev/null
++++ b/target/linux/zte/sg350h-recovery/build-recovery-slot.sh
+@@ -0,0 +1,39 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Wrap a ZWRT SG350H initramfs.itb into a pure-FIT ZTE kernel slot image
++# suitable for flashing at kernel0 (recovery slot, 32 MiB).
++#
++# Usage: build-recovery-slot.sh <initramfs.itb> <out-recovery-kernel0.bin> [version]
++
++set -eu
++
++if [ "$#" -lt 2 ]; then
++	echo "usage: $0 <initramfs.itb> <out.bin> [version]" >&2
++	exit 2
++fi
++
++ITB="$1"
++OUT="$2"
++VER="${3:-SG350H-REC-1}"
++
++SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
++TOP="$(CDPATH= cd -- "$SELF_DIR/../../../.." && pwd)"
++MKFW="$TOP/target/linux/zte/mkfw/zte-onu-mkfw.py"
++
++[ -f "$ITB" ] || { echo "error: input FIT not found: $ITB" >&2; exit 1; }
++[ -f "$MKFW" ] || { echo "error: zte-onu-mkfw.py not found: $MKFW" >&2; exit 1; }
++
++mkdir -p "$(dirname -- "$OUT")"
++TS="$(date -u +%Y%m%d%H%M%S)"
++
++# No -r/--rootfs: recovery slot carries kernel+initramfs only (rootfs size 0).
++# kernel0 is 32 MiB, reserve 4 erase blocks (512 KiB) for NAND bad blocks.
++python3 "$MKFW" "$ITB" "$OUT" \
++	--slot-size 0x2000000 \
++	--spare-blocks 4 \
++	-e 0x20000 \
++	-v "$VER" \
++	-p "STAR SG350H RECOVERY" \
++	-t "$TS"
++
++ls -lh "$OUT"
+\ No newline at end of file
+diff --git a/target/linux/zte/sg350h-recovery/zxboot_patch.py b/target/linux/zte/sg350h-recovery/zxboot_patch.py
+new file mode 100755
+index 00000000..126edff7
+--- /dev/null
++++ b/target/linux/zte/sg350h-recovery/zxboot_patch.py
+@@ -0,0 +1,302 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""SG350H zxboot patch / bootmeta helper (stage 1 skeleton).
++
++Works on the 2 MiB `boot` MTD dump (/dev/mtd0) of STAR SG350H (ZX279133,
++SGUV2.0.0B07, U-Boot 2021.01).
++
++NAND layout inside the 2 MiB boot partition (128 KiB erase blocks):
++
++    0x000000 - 0x0d1630   ZXIC BootROM header + U-Boot (read-only in Linux)
++    0x0d1630 - 0x0e0000   free tail of block 6 (same erase block as U-Boot tail)
++    0x0e0000 - 0x100000   block 7  : reserved for zxboot patch-code blob
++    0x100000 - 0x160000   blocks 8-10: free / future
++    0x160000 - 0x180000   block 11 : bootmeta block
++    0x180000 - 0x1a0000   block 12 : U-Boot env (custom CRC, do not touch)
++    0x1a0000 - 0x200000   blocks 13-15: zeroed reserve
++
++This tool only manipulates offline image files; it never flashes anything.
++Stage 2 wires the patched zxboot to read/write these blocks (RESET-button
++trigger, boot_tries increment, fallback to the kernel0 recovery slot).
++"""
++
++import argparse
++import binascii
++import hashlib
++import re
++import struct
++import sys
++from pathlib import Path
++
++BOOT_SIZE = 0x200000
++BLOCK_SIZE = 0x20000
++
++UBOOT_END = 0x0D1630
++FREE_TAIL_START = 0x0D1630
++FREE_TAIL_END = 0x0E0000
++
++PATCH_CODE_OFF = 0x0E0000
++PATCH_CODE_SIZE = 0x20000  # block 7
++BOOTMETA_OFF = 0x160000
++BOOTMETA_SIZE = 0x20000  # block 11
++ENV_OFF = 0x180000
++ENV_SIZE = 0x20000  # block 12
++ZERO_RESERVE_OFF = 0x1A0000
++
++BOOTROM_HEADER_MAGIC = b"0001ZXIC"
++VERSION_STRING_OFF = 0x0D1600
++VERSION_STRING_LEN = 12  # "SGUV2.0.0B07"
++IMAGE_LEN_OFF = 0x0D1624  # little-endian u32, == UBOOT_END in stock dump
++
++# Stage 2 hook points inside the stock U-Boot (file offset = VA - 0x88000000).
++# Recorded here so the next stage has a single source of truth.
++UBOOT_VA_BASE = 0x88000000
++STAGE2_HOOKS = {
++    "zxboot_flow": (0x062000, 0x0626B4),
++    "msg_switch_to_kernel": (0x0A213E, 0x0A213E),
++    "msg_search_kernel_failed": (0x0A2101, 0x0A2101),
++    "msg_bootm_cmd": (0x0A22D7, 0x0A22D7),
++    "msg_boot_kernel_failed": (0x0A22E5, 0x0A22E5),
++}
++
++BOOTMETA_MAGIC = b"SGRC"
++BOOTMETA_VERSION = 1
++BOOTMETA_FORMAT = "<4sHHIII8sI"  # magic, ver, max_tries, tries, flags, seq, rsvd, crc32
++BOOTMETA_STRUCT_SIZE = struct.calcsize(BOOTMETA_FORMAT)
++BOOTMETA_FLAG_FORCE_RECOVERY = 1 << 0
++BOOTMETA_FLAG_RECOVERY_REQUEST = 1 << 1
++
++
++def die(msg: str) -> None:
++    print(f"error: {msg}", file=sys.stderr)
++    raise SystemExit(2)
++
++
++def load_boot(path: Path) -> bytearray:
++    data = bytearray(path.read_bytes())
++    if len(data) != BOOT_SIZE:
++        die(f"{path}: expected {BOOT_SIZE} bytes (2 MiB boot mtd), got {len(data)}")
++    if BOOTROM_HEADER_MAGIC not in data[:0x200]:
++        print("warning: ZXIC BootROM magic not found in first 512 bytes", file=sys.stderr)
++    return data
++
++
++def sha256_hex(data: bytes) -> str:
++    return hashlib.sha256(data).hexdigest()
++
++
++def find_version(data: bytes) -> tuple[int, bytes] | tuple[None, None]:
++    m = re.search(rb"SGUV[0-9A-Za-z._-]{4,15}", data[UBOOT_END - 0x100 : UBOOT_END])
++    if not m:
++        return None, None
++    return UBOOT_END - 0x100 + m.start(), m.group(0)
++
++
++def region_all_ff(data: bytes, off: int, size: int) -> bool:
++    return all(b == 0xFF for b in data[off : off + size])
++
++
++def region_nonzero_count(data: bytes, off: int, size: int) -> int:
++    return sum(1 for b in data[off : off + size] if b != 0)
++
++
++def crc32_u32(data: bytes) -> int:
++    return binascii.crc32(data) & 0xFFFFFFFF
++
++
++def pack_bootmeta(tries: int = 0, max_tries: int = 3, flags: int = 0, seq: int = 0) -> bytes:
++    if not (0 <= max_tries <= 0xFFFF):
++        die("max_tries must fit in u16")
++    body = struct.pack(
++        "<4sHHIII8s",
++        BOOTMETA_MAGIC,
++        BOOTMETA_VERSION,
++        max_tries,
++        tries & 0xFFFFFFFF,
++        flags & 0xFFFFFFFF,
++        seq & 0xFFFFFFFF,
++        b"\x00" * 8,
++    )
++    block = bytearray(b"\xFF" * BOOTMETA_SIZE)
++    block[: len(body)] = body
++    block[len(body) : len(body) + 4] = struct.pack("<I", crc32_u32(body))
++    return bytes(block)
++
++
++def parse_bootmeta(buf: bytes) -> dict:
++    if len(buf) < BOOTMETA_STRUCT_SIZE:
++        die("bootmeta buffer too small")
++    magic, ver, max_tries, tries, flags, seq, rsvd, crc = struct.unpack_from(
++        BOOTMETA_FORMAT, buf, 0
++    )
++    body = buf[:BOOTMETA_STRUCT_SIZE - 4]
++    calc = crc32_u32(body)
++    return {
++        "magic": magic,
++        "version": ver,
++        "max_tries": max_tries,
++        "tries": tries,
++        "flags": flags,
++        "seq": seq,
++        "reserved": rsvd,
++        "crc_stored": crc,
++        "crc_calc": calc,
++        "crc_ok": magic == BOOTMETA_MAGIC and crc == calc,
++    }
++
++
++def cmd_info(args: argparse.Namespace) -> int:
++    data = load_boot(Path(args.dump))
++    ver_off, ver = find_version(data)
++    print(f"image          : {args.dump}")
++    print(f"size           : {len(data)} bytes ({len(data) // BLOCK_SIZE} x 128 KiB blocks)")
++    print(f"sha256         : {sha256_hex(data)}")
++    print(f"bootrom magic  : {'yes' if BOOTROM_HEADER_MAGIC in data[:0x200] else 'no'}")
++    print(f"u-boot version : {ver.decode('ascii', 'replace') if ver else '?'} @ {hex(ver_off) if ver_off else '?'}")
++    img_len = struct.unpack_from("<I", data, IMAGE_LEN_OFF)[0]
++    print(f"footer len     : {hex(img_len)} (expected {hex(UBOOT_END)})")
++    print()
++    print("layout:")
++    rows = [
++        ("bootrom+u-boot", 0, UBOOT_END, "stock code; BootROM checksum/verify boundary"),
++        ("free tail", FREE_TAIL_START, FREE_TAIL_END - FREE_TAIL_START, "same erase block as U-Boot tail"),
++        ("patch-code", PATCH_CODE_OFF, PATCH_CODE_SIZE, "reserved for stage 2 injected zxboot code"),
++        ("free", 0x100000, 0x60000, "blocks 8-10"),
++        ("bootmeta", BOOTMETA_OFF, BOOTMETA_SIZE, "stage 2 boot counter / force-recovery flags"),
++        ("env", ENV_OFF, ENV_SIZE, "U-Boot env (custom CRC, never patch by hand)"),
++        ("zero-reserve", ZERO_RESERVE_OFF, BOOT_SIZE - ZERO_RESERVE_OFF, "all 0x00"),
++    ]
++    for name, off, size, note in rows:
++        if name == "bootrom+u-boot":
++            state = "stock"
++        elif name == "env":
++            state = f"{region_nonzero_count(data, off, ENV_SIZE)} non-zero bytes"
++        elif name == "zero-reserve":
++            state = "zero" if region_nonzero_count(data, off, size) == 0 else "NOT zero"
++        else:
++            state = "FF (free)" if region_all_ff(data, off, size) else "in use"
++        print(f"  {off:#08x}-{off + size:#08x}  {name:<15} {state:<22} {note}")
++    print()
++    print("stage 2 zxboot hooks (VA base 0x88000000):")
++    for name, (start, end) in STAGE2_HOOKS.items():
++        print(f"  {name:<28} VA {UBOOT_VA_BASE + start:#010x}..{UBOOT_VA_BASE + end:#010x}")
++    return 0
++
++
++def cmd_parse_bootmeta(args: argparse.Namespace) -> int:
++    buf = Path(args.file).read_bytes()
++    meta = parse_bootmeta(buf)
++    for k, v in meta.items():
++        if isinstance(v, bool):
++            print(f"{k:12}: {v}")
++        elif isinstance(v, bytes):
++            print(f"{k:12}: {v!r}")
++        elif isinstance(v, int) and k != "version":
++            print(f"{k:12}: {v} ({v:#x})")
++        else:
++            print(f"{k:12}: {v}")
++    return 0 if meta["crc_ok"] else 1
++
++
++def cmd_make_bootmeta(args: argparse.Namespace) -> int:
++    block = pack_bootmeta(args.tries, args.max_tries, args.flags, args.seq)
++    Path(args.out).write_bytes(block)
++    print(f"wrote {args.out}: {len(block)} bytes, tries={args.tries}/{args.max_tries} "
++          f"flags={args.flags:#x} seq={args.seq}")
++    print(f"flash at boot offset {BOOTMETA_OFF:#x} (block 11, erase block aligned)")
++    return 0
++
++
++def cmd_test_version(args: argparse.Namespace) -> int:
++    data = load_boot(Path(args.dump))
++    old = data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN]
++    if not old.startswith(b"SGUV") or not old.endswith(b"7"):
++        die(f"unexpected version bytes at {VERSION_STRING_OFF:#x}: {old!r}")
++    new = old[:-1] + b"8"
++    data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN] = new
++    Path(args.out).write_bytes(data)
++    print(f"test patch: {old.decode()} -> {new.decode()} at {VERSION_STRING_OFF:#x}")
++    print(f"wrote {args.out} (sha256 {sha256_hex(data)})")
++    print()
++    print("WARNING: this only changes the U-Boot banner string. Before writing it")
++    print("to NAND, verify on serial that the BootROM accepts the modified image")
++    print("(secure-boot / digest check). Keep a known-good boot dump for recovery.")
++    return 0
++
++
++def cmd_compose(args: argparse.Namespace) -> int:
++    data = load_boot(Path(args.dump))
++
++    if args.version_test:
++        old = bytes(data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN])
++        data[VERSION_STRING_OFF : VERSION_STRING_OFF + VERSION_STRING_LEN] = old[:-1] + b"8"
++        print(f"applied version test patch: {old.decode()} -> {data[VERSION_STRING_OFF:VERSION_STRING_OFF + VERSION_STRING_LEN].decode()}")
++
++    if args.patch_code:
++        blob = Path(args.patch_code).read_bytes()
++        if len(blob) > PATCH_CODE_SIZE:
++            die(f"patch-code blob too large ({len(blob)} > {PATCH_CODE_SIZE})")
++        if not all(b == 0xFF for b in data[PATCH_CODE_OFF : PATCH_CODE_OFF + PATCH_CODE_SIZE]):
++            die(f"patch-code region {PATCH_CODE_OFF:#x} is not free in dump")
++        data[PATCH_CODE_OFF : PATCH_CODE_OFF + len(blob)] = blob
++        print(f"installed patch-code blob ({len(blob)} bytes) at {PATCH_CODE_OFF:#x}")
++
++    if args.bootmeta:
++        meta = Path(args.bootmeta).read_bytes()
++        if len(meta) != BOOTMETA_SIZE:
++            die(f"bootmeta block must be {BOOTMETA_SIZE} bytes, got {len(meta)}")
++        check = parse_bootmeta(meta)
++        if not check["crc_ok"]:
++            die("bootmeta block failed magic/CRC validation")
++        if not region_all_ff(data, BOOTMETA_OFF, BOOTMETA_SIZE):
++            die(f"bootmeta region {BOOTMETA_OFF:#x} is not free in dump")
++        data[BOOTMETA_OFF : BOOTMETA_OFF + BOOTMETA_SIZE] = meta
++        print(f"embedded bootmeta block at {BOOTMETA_OFF:#x} (tries={check['tries']}/{check['max_tries']}, flags={check['flags']:#x})")
++
++    Path(args.out).write_bytes(data)
++    print(f"wrote {args.out}: {len(data)} bytes, sha256 {sha256_hex(data)}")
++    return 0
++
++
++def build_parser() -> argparse.ArgumentParser:
++    p = argparse.ArgumentParser(description="SG350H zxboot patch / bootmeta helper (offline only)")
++    sub = p.add_subparsers(dest="cmd", required=True)
++
++    s = sub.add_parser("info", help="show layout and hook points of a boot dump")
++    s.add_argument("dump")
++    s.set_defaults(func=cmd_info)
++
++    s = sub.add_parser("make-bootmeta", help="generate a 128 KiB bootmeta block")
++    s.add_argument("--out", required=True)
++    s.add_argument("--tries", type=int, default=0)
++    s.add_argument("--max-tries", type=int, default=3)
++    s.add_argument("--flags", type=lambda x: int(x, 0), default=0)
++    s.add_argument("--seq", type=int, default=0)
++    s.set_defaults(func=cmd_make_bootmeta)
++
++    s = sub.add_parser("parse-bootmeta", help="decode and verify a bootmeta block")
++    s.add_argument("file")
++    s.set_defaults(func=cmd_parse_bootmeta)
++
++    s = sub.add_parser("test-version", help="make a 1-byte banner test image")
++    s.add_argument("dump")
++    s.add_argument("out")
++    s.set_defaults(func=cmd_test_version)
++
++    s = sub.add_parser("compose", help="compose a 2 MiB boot image with optional blobs")
++    s.add_argument("dump")
++    s.add_argument("--out", required=True)
++    s.add_argument("--version-test", action="store_true")
++    s.add_argument("--patch-code", help="raw code blob for block 7 (<= 128 KiB)")
++    s.add_argument("--bootmeta", help="128 KiB bootmeta block for block 11")
++    s.set_defaults(func=cmd_compose)
++    return p
++
++
++def main() -> int:
++    args = build_parser().parse_args()
++    return args.func(args)
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+\ No newline at end of file
+diff --git a/target/linux/zte/zx279133/base-files/etc/init.d/sg350h-recovery b/target/linux/zte/zx279133/base-files/etc/init.d/sg350h-recovery
+new file mode 100755
+index 00000000..4ca1f3fe
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/etc/init.d/sg350h-recovery
+@@ -0,0 +1,12 @@
++#!/bin/sh /etc/rc.common
++# SPDX-License-Identifier: GPL-2.0-only
++# Launch the SG350H Web recovery environment when booted from an initramfs
++# on board star,sg350h. The helper itself is a no-op on normal boots and on
++# other zx279133 boards.
++
++START=99
++
++start() {
++	[ -x /usr/share/sg350h-recovery/enter.sh ] || return 0
++	/usr/share/sg350h-recovery/enter.sh
++}
+\ No newline at end of file
+diff --git a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh
+new file mode 100644
+index 00000000..066c6c20
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/common.sh
+@@ -0,0 +1,44 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# SG350H recovery runtime: shared helpers.
++# Sourced by the init script, CGI and flash helper.
++
++SG350H_RECOVERY_DIR=/usr/share/sg350h-recovery
++SG350H_RECOVERY_WWW=/www/recovery
++SG350H_RECOVERY_TMP=/tmp/sg350h-recovery
++SG350H_RECOVERY_UPLOAD="$SG350H_RECOVERY_TMP/upload.bin"
++SG350H_RECOVERY_LOG="$SG350H_RECOVERY_TMP/flash.log"
++SG350H_RECOVERY_ACTIVE="$SG350H_RECOVERY_TMP/active"
++
++# Board gate: only the STAR SG350H (compatible "star,sg350h").
++sg350h_board_match() {
++	[ -r /proc/device-tree/compatible ] || return 1
++	tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'star,sg350h'
++}
++
++# Initramfs / recovery kernel detection.
++# Normal boot: / is overlay (or squashfs/ubifs via initramfs switch_root).
++# Recovery boot: / is rootfs/ramfs/tmpfs, or explicit cmdline override.
++sg350h_is_initramfs() {
++	case " $(cat /proc/cmdline 2>/dev/null) " in
++	*' sg350h.recovery=1 '*) return 0 ;;
++	esac
++
++	local fstype
++	fstype="$(awk '$2 == "/" { print $3; exit }' /proc/mounts 2>/dev/null)"
++	case "$fstype" in
++	rootfs|ramfs|tmpfs) return 0 ;;
++	esac
++	return 1
++}
++
++# True only when running on SG350H from an initramfs (i.e. the recovery slot
++# or a manually TFTP-booted initramfs image).
++sg350h_is_recovery() {
++	sg350h_board_match && sg350h_is_initramfs
++}
++
++sg350h_kv() {
++	local key="$1" file="$2"
++	awk -v k="$key" 'index($0, k "=") == 1 { sub("^[^=]*=", ""); print; exit }' "$file" 2>/dev/null
++}
+\ No newline at end of file
+diff --git a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/enter.sh b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/enter.sh
+new file mode 100755
+index 00000000..5cfe198c
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/enter.sh
+@@ -0,0 +1,97 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Enter the SG350H Web recovery environment.
++# Invoked from /etc/init.d/sg350h-recovery late in boot when running from an
++# initramfs. Configures a minimal LAN + DHCP + static uhttpd serving
++# /www/recovery. Idempotent: safe to re-run.
++
++. /usr/share/sg350h-recovery/common.sh
++
++mkdir -p "$SG350H_RECOVERY_TMP"
++
++log() {
++	echo "[sg350h-recovery] $*"
++	echo "[sg350h-recovery] $*" >> "$SG350H_RECOVERY_TMP/enter.log" 2>/dev/null
++}
++
++wait_lan_addr() {
++	local i=0
++	while [ "$i" -lt 15 ]; do
++		if ip -4 addr show 2>/dev/null | grep -q 'inet 192\.168\.1\.1/'; then
++			return 0
++		fi
++		sleep 1
++		i=$((i + 1))
++	done
++	return 1
++}
++
++fallback_lan() {
++	log "default network config not ready; applying raw br-lan fallback on lan1..lan4"
++	ip link add name br-lan type bridge 2>/dev/null || true
++	for p in lan1 lan2 lan3 lan4; do
++		[ -e "/sys/class/net/$p" ] || continue
++		ip link set "$p" master br-lan 2>/dev/null || true
++		ip link set "$p" up 2>/dev/null || true
++	done
++	ip addr add 192.168.1.1/24 dev br-lan 2>/dev/null || true
++	ip link set br-lan up 2>/dev/null || true
++}
++
++start_dhcp() {
++	[ -x /usr/sbin/dnsmasq ] || { log "dnsmasq missing; DHCP not started"; return 0; }
++
++	/etc/init.d/dnsmasq stop 2>/dev/null || true
++	cat > "$SG350H_RECOVERY_TMP/dnsmasq.conf" <<-'EOF'
++		interface=br-lan
++		bind-interfaces
++		dhcp-range=192.168.1.100,192.168.1.249,255.255.255.0,12h
++		dhcp-option=option:router,192.168.1.1
++		dhcp-option=option:dns-server,192.168.1.1
++		dhcp-authoritative
++		no-resolv
++		no-hosts
++		log-facility=/tmp/sg350h-recovery/dnsmasq.log
++	EOF
++	/usr/sbin/dnsmasq --conf-file="$SG350H_RECOVERY_TMP/dnsmasq.conf" \
++		--pid-file="$SG350H_RECOVERY_TMP/dnsmasq.pid" &
++	log "dnsmasq started on br-lan (192.168.1.100-249)"
++}
++
++start_web() {
++	/etc/init.d/uhttpd stop 2>/dev/null || true
++	cat > /etc/config/uhttpd <<-'EOF'
++		config uhttpd 'recovery'
++			list listen_http '0.0.0.0:80'
++			option home '/www/recovery'
++			option cgi_prefix '/cgi-bin'
++			option script_timeout '600'
++			option network_timeout '600'
++			option http_keepalive '0'
++			option no_dirlists '1'
++			option rfc1918_filter '0'
++	EOF
++	/etc/init.d/uhttpd start 2>/dev/null || {
++		log "uhttpd service start failed; trying direct spawn"
++		/usr/sbin/uhttpd -f -h /www/recovery -x /cgi-bin -p 0.0.0.0:80 \
++			-t 600 -T 600 >/dev/null 2>&1 &
++	}
++	log "uhttpd started: http://192.168.1.1/"
++}
++
++start() {
++	sg350h_is_recovery || return 0
++
++	# Keep recovery self-contained: no firewall, no conflicting DNS/uhttpd.
++	/etc/init.d/firewall stop 2>/dev/null || true
++
++	if ! wait_lan_addr; then
++		fallback_lan
++	fi
++
++	start_dhcp
++	start_web
++
++	echo "time=$(date +%s)" > "$SG350H_RECOVERY_ACTIVE"
++	log "recovery environment ready (board=star,sg350h, mode=initramfs)"
++}
+\ No newline at end of file
+diff --git a/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh
+new file mode 100755
+index 00000000..bb74d33c
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/usr/share/sg350h-recovery/flash.sh
+@@ -0,0 +1,57 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# Flash an uploaded sysupgrade image from the SG350H recovery environment.
++# Runs detached from the CGI; appends progress to /tmp/sg350h-recovery/flash.log.
++
++. /usr/share/sg350h-recovery/common.sh
++
++mkdir -p "$SG350H_RECOVERY_TMP"
++LOG="$SG350H_RECOVERY_LOG"
++IMG="${1:-$SG350H_RECOVERY_UPLOAD}"
++
++cleanup() {
++	rm -f "$SG350H_RECOVERY_TMP/flashing"
++}
++trap cleanup EXIT
++
++log() {
++	echo "[$(date +%H:%M:%S)] $*" >> "$LOG"
++}
++
++: > "$LOG"
++log "=== SG350H recovery flash ==="
++log "image: $IMG"
++
++if [ ! -s "$IMG" ]; then
++	log "ERROR: image missing or empty"
++	exit 1
++fi
++
++SIZE="$(wc -c < "$IMG" | tr -d ' ')"
++SHA="$(sha256sum "$IMG" | awk '{ print $1 }')"
++log "size: $SIZE bytes"
++log "sha256: $SHA"
++
++if [ ! -x /sbin/sysupgrade ]; then
++	log "ERROR: /sbin/sysupgrade not found in recovery rootfs"
++	exit 1
++fi
++
++# ZWRT's sysupgrade (platform.sh) validates the tar/board/kernel slot and
++# writes kernel1 + UBI. -n keeps this a clean "rescue" flash without pulling
++# config from a possibly broken system.
++log "calling: sysupgrade -n $IMG"
++/sbin/sysupgrade -n "$IMG" >> "$LOG" 2>&1
++RC=$?
++log "sysupgrade exit code: $RC"
++
++if [ "$RC" -ne 0 ]; then
++	log "ERROR: sysupgrade failed; system NOT rebooted"
++	exit "$RC"
++fi
++
++log "flash completed successfully, syncing and rebooting in 2s"
++sync
++sleep 2
++log "=== rebooting ==="
++reboot
+\ No newline at end of file
+diff --git a/target/linux/zte/zx279133/base-files/www/recovery/cgi-bin/recovery b/target/linux/zte/zx279133/base-files/www/recovery/cgi-bin/recovery
+new file mode 100755
+index 00000000..dc235811
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/www/recovery/cgi-bin/recovery
+@@ -0,0 +1,131 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# SG350H Web recovery CGI backend.
++#   GET  /cgi-bin/recovery?action=status
++#   POST /cgi-bin/recovery?action=upload   (raw body = sysupgrade image)
++#   POST /cgi-bin/recovery?action=flash
++#   GET  /cgi-bin/recovery?action=log
++#   POST /cgi-bin/recovery?action=reboot
++
++. /usr/share/sg350h-recovery/common.sh
++
++MAX_UPLOAD=67108864
++mkdir -p "$SG350H_RECOVERY_TMP"
++
++json_header() {
++	printf 'Status: 200 OK\r\n'
++	printf 'Content-Type: application/json; charset=utf-8\r\n'
++	printf 'Cache-Control: no-store\r\n\r\n'
++}
++
++reply_json() {
++	json_header
++	printf '%s\n' "$1"
++}
++
++fail() {
++	reply_json "{\"ok\":false,\"error\":\"$1\"}"
++	exit 0
++}
++
++json_escape() {
++	printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
++}
++
++action=''
++for pair in $(printf '%s' "${QUERY_STRING:-}" | tr '&' ' '); do
++	case "$pair" in
++	action=*) action="${pair#action=}" ;;
++	esac
++done
++method="${REQUEST_METHOD:-GET}"
++
++case "$action" in
++status)
++	board="$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | head -n1)"
++	kernel="$(uname -r)"
++	version="$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null | head -n1)"
++	version="$(json_escape "${version:-ZWRT}")"
++	uptime_s="$(awk '{ print int($1) }' /proc/uptime 2>/dev/null)"
++	mem_total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null)"
++	mem_avail="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)"
++	flashing=false
++	[ -e "$SG350H_RECOVERY_TMP/flashing" ] && flashing=true
++	fw_exists=false
++	fw_size=0
++	fw_sha=""
++	if [ -s "$SG350H_RECOVERY_UPLOAD" ]; then
++		fw_exists=true
++		fw_size="$(wc -c < "$SG350H_RECOVERY_UPLOAD" | tr -d ' ')"
++		fw_sha="$(cat "$SG350H_RECOVERY_TMP/upload.sha256" 2>/dev/null)"
++	fi
++	active=false
++	[ -e "$SG350H_RECOVERY_ACTIVE" ] && active=true
++	reply_json "{\"ok\":true,\"board\":\"$(json_escape "$board")\",\"kernel\":\"$(json_escape "$kernel")\",\"version\":\"$version\",\"mode\":\"recovery\",\"active\":$active,\"uptime\":${uptime_s:-0},\"mem_total_kb\":${mem_total:-0},\"mem_avail_kb\":${mem_avail:-0},\"fw\":{\"exists\":$fw_exists,\"size\":$fw_size,\"sha256\":\"$fw_sha\"},\"flashing\":$flashing,\"upload_limit\":$MAX_UPLOAD}"
++	;;
++
++upload)
++	[ "$method" = "POST" ] || fail "upload requires POST"
++	[ ! -e "$SG350H_RECOVERY_TMP/flashing" ] || fail "flash already in progress"
++	len="${CONTENT_LENGTH:-}"
++	case "$len" in
++	''|*[!0-9]*) fail "missing or invalid Content-Length" ;;
++	esac
++	[ "$len" -gt 0 ] || fail "empty upload"
++	[ "$len" -le "$MAX_UPLOAD" ] || fail "image too large (limit $MAX_UPLOAD bytes)"
++
++	part="$SG350H_RECOVERY_TMP/upload.part"
++	rm -f "$part" "$SG350H_RECOVERY_UPLOAD" "$SG350H_RECOVERY_TMP/upload.sha256"
++	cat > "$part" || fail "failed to write upload"
++	got="$(wc -c < "$part" | tr -d ' ')"
++	if [ "$got" != "$len" ]; then
++		rm -f "$part"
++		fail "incomplete upload ($got/$len bytes)"
++	fi
++	sha="$(sha256sum "$part" | awk '{ print $1 }')"
++	want="${HTTP_X_SG350H_SHA256:-}"
++	if [ -n "$want" ] && [ "$want" != "$sha" ]; then
++		rm -f "$part"
++		fail "sha256 mismatch (server: $sha)"
++	fi
++	mv "$part" "$SG350H_RECOVERY_UPLOAD"
++	echo "$sha" > "$SG350H_RECOVERY_TMP/upload.sha256"
++	reply_json "{\"ok\":true,\"size\":$got,\"sha256\":\"$sha\"}"
++	;;
++
++flash)
++	[ "$method" = "POST" ] || fail "flash requires POST"
++	[ ! -e "$SG350H_RECOVERY_TMP/flashing" ] || fail "flash already in progress"
++	[ -s "$SG350H_RECOVERY_UPLOAD" ] || fail "no uploaded image; upload sysupgrade.bin first"
++	[ -x "$SG350H_RECOVERY_DIR/flash.sh" ] || fail "flash helper missing"
++
++	: > "$SG350H_RECOVERY_LOG"
++	echo "$(cat "$SG350H_RECOVERY_TMP/upload.sha256" 2>/dev/null)" > "$SG350H_RECOVERY_TMP/flash.sha256"
++	touch "$SG350H_RECOVERY_TMP/flashing"
++	( /usr/share/sg350h-recovery/flash.sh "$SG350H_RECOVERY_UPLOAD" \
++		</dev/null >/dev/null 2>&1 ) &
++	reply_json '{"ok":true,"message":"flash started"}'
++	;;
++
++log)
++	printf 'Status: 200 OK\r\n'
++	printf 'Content-Type: text/plain; charset=utf-8\r\n'
++	printf 'Cache-Control: no-store\r\n\r\n'
++	if [ -f "$SG350H_RECOVERY_LOG" ]; then
++		tail -n 200 "$SG350H_RECOVERY_LOG"
++	else
++		echo "(no log yet)"
++	fi
++	;;
++
++reboot)
++	[ "$method" = "POST" ] || fail "reboot requires POST"
++	[ ! -e "$SG350H_RECOVERY_TMP/flashing" ] || fail "flash in progress; wait for it to finish"
++	( sleep 1; reboot ) </dev/null >/dev/null 2>&1 &
++	reply_json '{"ok":true}'
++	;;
++
++*)
++	fail "unknown action"
++	;;
++esac
+\ No newline at end of file
+diff --git a/target/linux/zte/zx279133/base-files/www/recovery/index.html b/target/linux/zte/zx279133/base-files/www/recovery/index.html
+new file mode 100644
+index 00000000..6231122b
+--- /dev/null
++++ b/target/linux/zte/zx279133/base-files/www/recovery/index.html
+@@ -0,0 +1,456 @@
++<!DOCTYPE html>
++<html lang="zh-CN">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>SG350H 恢复中心</title>
++<style>
++  :root {
++    --bg: #0b1020;
++    --panel: #121a2e;
++    --panel-2: #18233d;
++    --line: #263558;
++    --text: #e6edf7;
++    --muted: #8ea0bf;
++    --accent: #4c8dff;
++    --accent-2: #28c7a7;
++    --warn: #ffb454;
++    --danger: #ff5d6c;
++    --ok: #3ddc97;
++  }
++  * { box-sizing: border-box; }
++  html, body { margin: 0; padding: 0; }
++  body {
++    background: radial-gradient(1200px 600px at 20% -10%, #1b2a4d 0%, var(--bg) 55%) fixed;
++    color: var(--text);
++    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
++    line-height: 1.55;
++    min-height: 100vh;
++  }
++  .wrap { max-width: 1040px; margin: 0 auto; padding: 28px 18px 48px; }
++  header { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; flex-wrap: wrap; }
++  .logo {
++    width: 44px; height: 44px; border-radius: 12px;
++    background: linear-gradient(135deg, var(--accent), var(--accent-2));
++    display: flex; align-items: center; justify-content: center;
++    font-weight: 800; font-size: 18px; color: #071021;
++    box-shadow: 0 8px 24px rgba(76, 141, 255, .35);
++  }
++  h1 { font-size: 21px; margin: 0; letter-spacing: .3px; }
++  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
++  .pill {
++    margin-left: auto; display: inline-flex; align-items: center; gap: 8px;
++    background: rgba(61, 220, 151, .12); color: var(--ok);
++    border: 1px solid rgba(61, 220, 151, .35);
++    border-radius: 999px; padding: 6px 12px; font-size: 13px;
++  }
++  .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); animation: pulse 1.6s infinite; }
++  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
++
++  .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px; }
++  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; min-width: 0; }
++  .stat .k { color: var(--muted); font-size: 12px; }
++  .stat .v { font-size: 15px; font-weight: 600; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
++  .span2 { grid-column: span 2; }
++  .span3 { grid-column: span 3; }
++
++  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
++  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
++  .card h2 { font-size: 15px; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
++  .step {
++    display: inline-flex; width: 22px; height: 22px; border-radius: 50%;
++    background: var(--accent); color: #061024; align-items: center; justify-content: center;
++    font-size: 12px; font-weight: 800;
++  }
++  .hint { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
++
++  .drop {
++    border: 2px dashed #34507f; border-radius: 12px; padding: 26px 14px;
++    text-align: center; cursor: pointer; transition: .15s; background: rgba(76, 141, 255, .04);
++  }
++  .drop:hover, .drop.over { border-color: var(--accent); background: rgba(76, 141, 255, .10); }
++  .drop strong { display: block; font-size: 15px; margin-bottom: 4px; }
++  .drop span { color: var(--muted); font-size: 13px; }
++  .drop input { display: none; }
++  .fileinfo { margin-top: 12px; font-size: 13px; color: var(--muted); word-break: break-all; }
++  .fileinfo b { color: var(--text); font-weight: 600; }
++
++  .bar { height: 8px; background: #0a1224; border-radius: 99px; overflow: hidden; margin-top: 12px; display: none; }
++  .bar.show { display: block; }
++  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .15s; }
++
++  .warnbox {
++    background: rgba(255, 180, 84, .08); border: 1px solid rgba(255, 180, 84, .35);
++    color: #ffd9a3; border-radius: 10px; padding: 10px 12px; font-size: 13px; margin-bottom: 14px;
++  }
++  .btn {
++    appearance: none; border: 0; border-radius: 10px; padding: 11px 18px; font-size: 14px;
++    font-weight: 700; cursor: pointer; color: #fff; background: #2c3a5c; transition: .15s;
++  }
++  .btn:hover:not(:disabled) { filter: brightness(1.1); }
++  .btn:disabled { opacity: .45; cursor: not-allowed; }
++  .btn.primary { background: linear-gradient(135deg, var(--accent), #3b6fe0); }
++  .btn.danger { background: linear-gradient(135deg, #e2485a, #c93b4d); }
++  .btn.ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
++  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
++  .grow { flex: 1 1 auto; }
++
++  .logcard { margin-bottom: 16px; }
++  .loghead { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
++  .loghead h2 { margin: 0; }
++  .badge { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #22304f; color: var(--muted); }
++  .badge.run { background: rgba(76, 141, 255, .18); color: #9fc0ff; }
++  .badge.ok { background: rgba(61, 220, 151, .15); color: var(--ok); }
++  .badge.err { background: rgba(255, 93, 108, .15); color: #ff9aa4; }
++  pre#log {
++    margin: 0; background: #070c18; border: 1px solid #1c2944; border-radius: 10px;
++    padding: 12px 14px; font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
++    color: #bfd0ea; min-height: 130px; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-all;
++  }
++
++  footer { color: var(--muted); font-size: 12.5px; text-align: center; margin-top: 22px; }
++  .toast {
++    position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(20px);
++    background: #1c2a48; border: 1px solid var(--line); color: var(--text);
++    padding: 10px 16px; border-radius: 10px; font-size: 13.5px; opacity: 0;
++    transition: .25s; pointer-events: none; max-width: 90vw; box-shadow: 0 12px 32px rgba(0,0,0,.45);
++  }
++  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
++
++  @media (max-width: 820px) {
++    .grid { grid-template-columns: repeat(2, 1fr); }
++    .span2, .span3 { grid-column: span 2; }
++    .cols { grid-template-columns: 1fr; }
++    .pill { margin-left: 0; }
++  }
++</style>
++</head>
++<body>
++<div class="wrap">
++  <header>
++    <div class="logo">S</div>
++    <div>
++      <h1>SG350H 恢复中心</h1>
++      <div class="sub">Web Recovery · STAR SG350H · ZX279133</div>
++    </div>
++    <div class="pill"><i></i>恢复模式在线</div>
++  </header>
++
++  <section class="grid">
++    <div class="stat span2"><div class="k">固件版本</div><div class="v" id="st-version">—</div></div>
++    <div class="stat span2"><div class="k">内核</div><div class="v" id="st-kernel">—</div></div>
++    <div class="stat span2"><div class="k">运行时间</div><div class="v" id="st-uptime">—</div></div>
++    <div class="stat span3"><div class="k">可用内存 / 总内存</div><div class="v" id="st-mem">—</div></div>
++    <div class="stat span3"><div class="k">已上传固件</div><div class="v" id="st-fw">未上传</div></div>
++  </section>
++
++  <section class="cols">
++    <div class="card">
++      <h2><span class="step">1</span>选择 sysupgrade 固件</h2>
++      <p class="hint">支持 ZWRT SG350H 的 <code>*-sysupgrade.bin</code>（最大 64 MiB）。上传后会自动计算 SHA-256。</p>
++      <label class="drop" id="drop">
++        <input type="file" id="file" accept=".bin,.itb,application/octet-stream">
++        <strong>点击选择或拖拽固件到此</strong>
++        <span id="drop-sub">也可以直接拖入浏览器窗口</span>
++      </label>
++      <div class="bar" id="up-bar"><i id="up-bar-i"></i></div>
++      <div class="fileinfo" id="up-info">尚未选择文件</div>
++    </div>
++
++    <div class="card">
++      <h2><span class="step">2</span>校验并刷写</h2>
++      <p class="hint">恢复模式会以 <code>sysupgrade -n</code> 覆盖写入 kernel1 + UBI 并自动重启，适合系统损坏时救砖。</p>
++      <div class="warnbox">
++        刷写过程中请勿断电或拔网线。写入完成前设备会持续保持与当前页面的连接，完成后自动重启（约需 2–4 分钟）。
++      </div>
++      <div class="row">
++        <button class="btn primary grow" id="btn-flash" disabled>开始刷写</button>
++        <button class="btn ghost" id="btn-reboot">重启设备</button>
++      </div>
++      <div class="fileinfo" id="flash-info">等待上传固件…</div>
++    </div>
++  </section>
++
++  <section class="card logcard">
++    <div class="loghead">
++      <h2>刷写日志</h2>
++      <span class="badge" id="log-badge">空闲</span>
++      <span class="grow"></span>
++      <button class="btn ghost" id="btn-refresh" style="padding:6px 12px;font-size:13px;">刷新状态</button>
++    </div>
++    <pre id="log">等待开始…</pre>
++  </section>
++
++  <footer>
++    SG350H Recovery · 仅在恢复模式（initramfs）下提供 · 刷写完成后请访问 192.168.1.1
++  </footer>
++</div>
++<div class="toast" id="toast"></div>
++
++<script>
++(function () {
++  var API = 'cgi-bin/recovery';
++  var state = { status: null, flashing: false, uploading: false, uploaded: null, logTimer: null, statusTimer: null, rebooting: false };
++
++  function $(id) { return document.getElementById(id); }
++  function fmtBytes(n) {
++    if (!n && n !== 0) return '—';
++    if (n < 1024) return n + ' B';
++    if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';
++    return (n / 1048576).toFixed(2) + ' MiB';
++  }
++  function fmtUptime(s) {
++    s = Number(s) || 0;
++    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
++    if (h > 0) return h + ' 小时 ' + m + ' 分';
++    if (m > 0) return m + ' 分 ' + sec + ' 秒';
++    return sec + ' 秒';
++  }
++  function toast(msg, ms) {
++    var t = $('toast');
++    t.textContent = msg;
++    t.classList.add('show');
++    clearTimeout(t._h);
++    t._h = setTimeout(function () { t.classList.remove('show'); }, ms || 2600);
++  }
++  function setBadge(text, cls) {
++    var b = $('log-badge');
++    b.textContent = text;
++    b.className = 'badge' + (cls ? ' ' + cls : '');
++  }
++
++  function refreshStatus() {
++    if (state.rebooting) return;
++    fetch(API + '?action=status', { cache: 'no-store' })
++      .then(function (r) { return r.json(); })
++      .then(function (j) {
++        if (!j.ok) throw new Error(j.error || 'status failed');
++        state.status = j;
++        $('st-version').textContent = j.version || '—';
++        $('st-kernel').textContent = j.kernel || '—';
++        $('st-uptime').textContent = fmtUptime(j.uptime);
++        $('st-mem').textContent = fmtBytes(j.mem_avail_kb * 1024) + ' / ' + fmtBytes(j.mem_total_kb * 1024);
++        if (j.fw && j.fw.exists && !state.uploading && !state.flashing) {
++          $('st-fw').textContent = fmtBytes(j.fw.size) + ' · ' + (j.fw.sha256 || '').slice(0, 12) + '…';
++          if (!state.uploaded) {
++            state.uploaded = j.fw;
++            $('up-info').innerHTML = '已上传：<b>' + fmtBytes(j.fw.size) + '</b><br>SHA-256：<b>' + (j.fw.sha256 || '—') + '</b>';
++            $('flash-info').textContent = '固件已就绪，可以开始刷写。';
++            $('btn-flash').disabled = j.flashing;
++          }
++        } else if (!state.uploading) {
++          $('st-fw').textContent = (j.fw && j.fw.exists) ? (fmtBytes(j.fw.size) + ' · 上传/刷写中') : '未上传';
++        }
++        if (j.flashing && !state.flashing) {
++          state.flashing = true;
++          setBadge('刷写中', 'run');
++          $('flash-info').textContent = '正在刷写，请勿断电…';
++          $('btn-flash').disabled = true;
++          $('btn-reboot').disabled = true;
++          startLogPolling();
++        } else if (!j.flashing && state.flashing) {
++          state.flashing = false;
++          stopLogPolling();
++          pollLogOnce();
++        }
++      })
++      .catch(function () {
++        if (state.flashing || state.rebooting) {
++          onDeviceRebooting();
++        }
++      });
++  }
++
++  function startLogPolling() {
++    stopLogPolling();
++    pollLogOnce();
++    state.logTimer = setInterval(pollLogOnce, 1000);
++  }
++  function stopLogPolling() {
++    if (state.logTimer) { clearInterval(state.logTimer); state.logTimer = null; }
++  }
++  function pollLogOnce() {
++    fetch(API + '?action=log', { cache: 'no-store' })
++      .then(function (r) { return r.text(); })
++      .then(function (txt) {
++        var pre = $('log');
++        var stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
++        pre.textContent = txt || '(empty)';
++        if (stick) pre.scrollTop = pre.scrollHeight;
++        if (/flash completed successfully|=== rebooting ===/.test(txt)) {
++          setBadge('已完成，正在重启', 'ok');
++          $('flash-info').textContent = '刷写完成，设备正在重启…';
++          onDeviceRebooting();
++        } else if (/ERROR:|exit code: [1-9]/.test(txt)) {
++          setBadge('失败', 'err');
++          $('flash-info').textContent = '刷写失败，请查看日志。';
++          state.flashing = false;
++          stopLogPolling();
++          $('btn-reboot').disabled = false;
++        } else if (txt && !/^\(no log/.test(txt)) {
++          setBadge('刷写中', 'run');
++        }
++      })
++      .catch(function () { /* device may be rebooting */ });
++  }
++  function onDeviceRebooting() {
++    if (state.rebooting) return;
++    state.rebooting = true;
++    stopLogPolling();
++    setBadge('重启中', 'run');
++    $('flash-info').textContent = '设备正在重启，请稍候…（约 1–3 分钟，正常启动后访问 192.168.1.1）';
++    toast('设备正在重启，页面会自动重试连接', 5000);
++    var tries = 0;
++    var t = setInterval(function () {
++      tries++;
++      fetch(API + '?action=status', { cache: 'no-store' })
++        .then(function (r) { return r.json(); })
++        .then(function (j) {
++          if (j && j.ok) {
++            clearInterval(t);
++            state.rebooting = false;
++            state.flashing = false;
++            setBadge('恢复模式在线', '');
++            toast('恢复模式已重新上线', 3000);
++            refreshStatus();
++          }
++        })
++        .catch(function () {
++          if (tries === 120) { clearInterval(t); state.rebooting = false; }
++        });
++    }, 3000);
++  }
++
++  function handleFile(file) {
++    if (!file) return;
++    if (!/\.(bin|itb)$/i.test(file.name)) {
++      toast('请选择 .bin 或 .itb 固件文件');
++      return;
++    }
++    if (file.size > 64 * 1024 * 1024) {
++      toast('文件超过 64 MiB 上限');
++      return;
++    }
++    if (file.size === 0) { toast('文件为空'); return; }
++    uploadFile(file);
++  }
++
++  function uploadFile(file) {
++    var xhr = new XMLHttpRequest();
++    var bar = $('up-bar'), barI = $('up-bar-i');
++    bar.classList.add('show');
++    barI.style.width = '0%';
++    state.uploading = true;
++    state.uploaded = null;
++    $('btn-flash').disabled = true;
++    $('flash-info').textContent = '正在上传…';
++    $('up-info').innerHTML = '正在上传：<b>' + file.name + '</b>（' + fmtBytes(file.size) + '）';
++    xhr.open('POST', API + '?action=upload', true);
++    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
++    xhr.upload.onprogress = function (e) {
++      if (e.lengthComputable) {
++        var pct = Math.min(100, Math.round(e.loaded / e.total * 100));
++        barI.style.width = pct + '%';
++        $('up-info').innerHTML = '正在上传：<b>' + file.name + '</b>（' + pct + '%）';
++      }
++    };
++    xhr.onload = function () {
++      var j = null;
++      try { j = JSON.parse(xhr.responseText); } catch (e) {}
++      state.uploading = false;
++      if (xhr.status === 200 && j && j.ok) {
++        barI.style.width = '100%';
++        state.uploaded = { size: j.size, sha256: j.sha256, name: file.name };
++        $('up-info').innerHTML = '上传完成：<b>' + file.name + '</b><br>大小：<b>' + fmtBytes(j.size) + '</b><br>SHA-256：<b>' + j.sha256 + '</b>';
++        $('flash-info').textContent = '固件已上传并计算校验值，可以开始刷写。';
++        $('btn-flash').disabled = !!state.flashing;
++        setBadge('就绪', '');
++        toast('固件上传成功');
++      } else {
++        var msg = (j && j.error) || ('HTTP ' + xhr.status);
++        $('up-info').textContent = '上传失败：' + msg;
++        $('flash-info').textContent = '请重新上传固件。';
++        toast('上传失败：' + msg, 4000);
++      }
++      setTimeout(function () { bar.classList.remove('show'); }, 1400);
++    };
++    xhr.onerror = function () {
++      state.uploading = false;
++      $('up-info').textContent = '上传失败：网络连接中断';
++      $('flash-info').textContent = '请重新上传固件。';
++      setTimeout(function () { bar.classList.remove('show'); }, 1400);
++      toast('上传失败：连接中断', 4000);
++    };
++    xhr.send(file);
++  }
++
++  function doFlash() {
++    if (state.uploading) { toast('固件仍在上传，请稍候'); return; }
++    if (!state.uploaded) { toast('请先上传固件'); return; }
++    if (state.flashing || state.rebooting) return;
++    var name = state.uploaded.name || '已上传固件';
++    if (!window.confirm('确认开始刷写？\n\n镜像：' + name + '\n大小：' + fmtBytes(state.uploaded.size) + '\n\n刷写期间请勿断电、勿关闭页面。')) return;
++    $('btn-flash').disabled = true;
++    $('btn-reboot').disabled = true;
++    state.flashing = true;
++    setBadge('准备刷写', 'run');
++    $('flash-info').textContent = '正在启动刷写…';
++    $('log').textContent = '';
++    fetch(API + '?action=flash', { method: 'POST', cache: 'no-store' })
++      .then(function (r) { return r.json(); })
++      .then(function (j) {
++        if (!j.ok) {
++          state.flashing = false;
++          $('btn-flash').disabled = false;
++          $('btn-reboot').disabled = false;
++          setBadge('失败', 'err');
++          $('flash-info').textContent = '启动刷写失败：' + (j.error || 'unknown');
++          toast('启动刷写失败：' + (j.error || 'unknown'), 4000);
++          return;
++        }
++        startLogPolling();
++      })
++      .catch(function (e) {
++        state.flashing = false;
++        $('btn-flash').disabled = false;
++        $('btn-reboot').disabled = false;
++        setBadge('失败', 'err');
++        $('flash-info').textContent = '启动刷写失败：无法连接恢复服务';
++      });
++  }
++
++  function doReboot() {
++    if (!window.confirm('确认立即重启设备？')) return;
++    fetch(API + '?action=reboot', { method: 'POST', cache: 'no-store' })
++      .then(function (r) { return r.json(); })
++      .then(function (j) {
++        if (!j.ok) { toast(j.error || '重启失败', 3500); return; }
++        state.rebooting = true;
++        onDeviceRebooting();
++      })
++      .catch(function () { toast('无法连接恢复服务', 3500); });
++  }
++
++  // Wire up events (the <label> natively opens the file picker on click)
++  $('file').addEventListener('change', function (e) { handleFile(e.target.files[0]); e.target.value = ''; });
++  ['dragenter', 'dragover'].forEach(function (ev) {
++    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.add('over'); });
++  });
++  ['dragleave', 'drop'].forEach(function (ev) {
++    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.remove('over'); });
++  });
++  document.addEventListener('drop', function (e) {
++    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
++    if (f) handleFile(f);
++  });
++  $('btn-flash').addEventListener('click', doFlash);
++  $('btn-reboot').addEventListener('click', doReboot);
++  $('btn-refresh').addEventListener('click', function () { refreshStatus(); if (state.flashing) pollLogOnce(); });
++
++  // Boot
++  refreshStatus();
++  state.statusTimer = setInterval(refreshStatus, 2000);
++})();
++</script>
++</body>
++</html>
+\ No newline at end of file
