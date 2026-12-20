@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SG350H 恢复中心</title>
+<title>ZX279133 恢复中心</title>
 <style>
   :root {
     --bg: #0b1020;
@@ -128,10 +128,10 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="logo">S</div>
+    <div class="logo">Z</div>
     <div>
-      <h1>SG350H 恢复中心</h1>
-      <div class="sub">Web Recovery · STAR SG350H · ZX279133</div>
+      <h1>ZX279133 恢复中心</h1>
+      <div class="sub" id="st-board">Web Recovery · SG350H / SK-D840N · ZX279133</div>
     </div>
     <div class="pill"><i></i>恢复模式在线</div>
   </header>
@@ -147,7 +147,7 @@
   <section class="cols">
     <div class="card">
       <h2><span class="step">1</span>选择 sysupgrade 固件</h2>
-      <p class="hint">支持 ZWRT SG350H 的 <code>*-sysupgrade.bin</code>（最大 64 MiB）。上传后会自动计算 SHA-256。</p>
+      <p class="hint">支持当前机型对应的 ZWRT <code>*-sysupgrade.bin</code>（最大 64 MiB）。上传后会自动计算 SHA-256。</p>
       <label class="drop" id="drop">
         <input type="file" id="file" accept=".bin,.itb,application/octet-stream">
         <strong>点击选择或拖拽固件到此</strong>
@@ -182,7 +182,7 @@
   </section>
 
   <footer>
-    SG350H Recovery · 仅在恢复模式（initramfs）下提供 · 刷写完成后请访问 192.168.1.1
+    ZX279133 Recovery · 仅在恢复模式（initramfs）下提供 · 刷写完成后请访问 192.168.1.1
   </footer>
 </div>
 <div class="toast" id="toast"></div>
@@ -226,6 +226,9 @@
       .then(function (j) {
         if (!j.ok) throw new Error(j.error || 'status failed');
         state.status = j;
+        var boardNames = { 'star,sg350h': 'STAR SG350H', 'skyworth,sk-d840n': 'Skyworth SK-D840N' };
+        var boardLabel = boardNames[j.board] || j.board || 'ZX279133';
+        $('st-board').textContent = 'Web Recovery · ' + boardLabel + ' · ZX279133';
         $('st-version').textContent = j.version || '—';
         $('st-kernel').textContent = j.kernel || '—';
         $('st-uptime').textContent = fmtUptime(j.uptime);

@@ -1,7 +1,7 @@
 From 0517954893184ab7922dbcddfc70efb1917086c8 Mon Sep 17 00:00:00 2001
 From: xiaodandaodao <xiaodandaodao@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 21:07:40 +0800
-Subject: [PATCH 2/2] zte: sg350h stage-2 zxboot hook and recovery slot
+Subject: [PATCH 2/3] zte: sg350h stage-2 zxboot hook and recovery slot
  installer
 
 Patch stock zxboot via U-Boot cave blob to track bootmeta, trigger recovery on RESET/failed boots and inject sg350h.recovery=1. Shrink ubi to 179M, repurpose kernel0 as recovery slot, add boot-ok counter clear and initramfs installer. Offline verified with Unicorn; not yet built or tested on hardware.

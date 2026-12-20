@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Enter the SG350H Web recovery environment.
+# Enter the ZX279133 Web recovery environment (SG350H / SK-D840N).
 # Invoked from /etc/init.d/sg350h-recovery late in boot when running from an
 # initramfs. Configures a minimal LAN + DHCP + static uhttpd serving
 # /www/recovery. Idempotent: safe to re-run.
@@ -93,5 +93,5 @@ start() {
 	start_web
 
 	echo "time=$(date +%s)" > "$SG350H_RECOVERY_ACTIVE"
-	log "recovery environment ready (board=star,sg350h, mode=initramfs)"
+	log "recovery environment ready (board=$(sg350h_board_label), mode=initramfs)"
 }

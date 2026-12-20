@@ -3,6 +3,9 @@
 状态：**阶段二代码与离线验证已完成（未构建固件、未刷写、未上机、未推送）**
 分支：`sg350h-recovery`（基于 `next`）
 
+> 本文为 STAR SG350H 的设计与参数。Skyworth SK-D840N（164 MiB UBI / bootmeta block 13 /
+> U-Boot `svn308776`）的差异与说明见 [sk-d840n-recovery.md](sk-d840n-recovery.md)。
+
 目标：在 SG350H（ZX279133 / ZWRT）上实现类似第三方 U-Boot 的「系统损坏也能进 Web 刷机」能力，
 同时尽量不动原厂 zxboot 的核心引导逻辑：
 

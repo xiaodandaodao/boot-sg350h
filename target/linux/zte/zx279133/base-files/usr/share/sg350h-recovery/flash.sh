@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Flash an uploaded sysupgrade image from the SG350H recovery environment.
+# Flash an uploaded sysupgrade image from the ZX279133 recovery environment.
 # Runs detached from the CGI; appends progress to /tmp/sg350h-recovery/flash.log.
 
 . /usr/share/sg350h-recovery/common.sh
@@ -19,7 +19,7 @@ log() {
 }
 
 : > "$LOG"
-log "=== SG350H recovery flash ==="
+log "=== $(sg350h_board_label) recovery flash ==="
 log "image: $IMG"
 
 if [ ! -s "$IMG" ]; then

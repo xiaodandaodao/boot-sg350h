@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# SG350H Web recovery CGI backend.
+# ZX279133 Web recovery CGI backend (SG350H / SK-D840N).
 #   GET  /cgi-bin/recovery?action=status
 #   POST /cgi-bin/recovery?action=upload   (raw body = sysupgrade image)
 #   POST /cgi-bin/recovery?action=flash
