@@ -45,6 +45,9 @@ python3 target/linux/zte/sg350h-recovery/zxboot_patch.py verify-stage2 \
 | SG350H | 832 B | `0x20200` | `0x620dc` / `0x624b4` | `SGUV2.0.0B08` | 1 / 3 / 6 |
 | SK-D840N | 866 B | `0x20200` | `0x62d90` / `0x63140` / `0x631d0` | `rec308776` | 1 / 3 / 4 |
 
+两份 `.bin` 都提交进了版本库；CI（`.github/workflows/release.yml`）会用 clang 重新汇编，
+与提交的 blob 逐字节比对，不一致即失败，避免源码与二进制脱节。
+
 1 字节 BootROM 放行测试镜像：`zxboot_patch.py test-version <stock> <out-2m.bin>`。
 
 SK-D840N 的公开 stock 镜像 sha256：`0f8efd0c8cb1083e813bcf6a3c6a138670fad5f3d6ec79330b410c15afe1f941`

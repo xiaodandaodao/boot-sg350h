@@ -1,0 +1,153 @@
+name: release
+
+# 每次推 main 产出一个带时间戳的快照 Release：
+#   tag      snapshot-YYYYMMDD-HHMMSS   (UTC，字典序 = 时间序)
+#   assets   *-YYYYMMDD-HHMMSS.*
+# 手动触发（workflow_dispatch）走同一套流程。
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+env:
+  TZ: UTC
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          clang --version | head -n 1
+          python3 --version
+
+      # 仓库里的 blob 是提交进版本库的；这里重新汇编一遍，确认二进制与 .S 一致。
+      - name: Rebuild blobs and compare with committed
+        run: |
+          set -eu
+          out="$RUNNER_TEMP/blob"
+          mkdir -p "$out"
+          sh target/linux/zte/sg350h-recovery/build-zxboot-patch.sh "$out"
+          for b in zxboot_stage2.bin zxboot_stage2_sk-d840n.bin; do
+            if ! cmp -s "$out/$b" "target/linux/zte/sg350h-recovery/$b"; then
+              echo "::error file=target/linux/zte/sg350h-recovery/$b::$b 与 .S 重新汇编的结果不一致"
+              exit 1
+            fi
+            echo "$b 可复现（$(wc -c < "$out/$b" | tr -d ' ') 字节）"
+          done
+
+      - name: Stage assets
+        run: |
+          set -eu
+          ts="$(date -u +%Y%m%d-%H%M%S)"
+          sha="$(git rev-parse --short=7 HEAD)"
+          full="$(git rev-parse HEAD)"
+          echo "TS=$ts"     >> "$GITHUB_ENV"
+          echo "SHA=$sha"   >> "$GITHUB_ENV"
+          echo "FULL=$full" >> "$GITHUB_ENV"
+
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$dist"
+          src=target/linux/zte/sg350h-recovery
+
+          cp "$src/zxboot_stage2.bin"            "$dist/zxboot_stage2-$ts.bin"
+          cp "$src/zxboot_stage2_sk-d840n.bin"   "$dist/zxboot_stage2_sk-d840n-$ts.bin"
+          cp "$src/zxboot_stage2.json"           "$dist/zxboot_stage2-$ts.json"
+          cp "$src/zxboot_stage2_sk-d840n.json"  "$dist/zxboot_stage2_sk-d840n-$ts.json"
+
+          tar -czf "$dist/patches-$ts.tar.gz" patches
+          tar -czf "$dist/boot-sg350h-$ts-$sha.tar.gz" \
+            README.md docs patches LICENSES target/linux/zte/sg350h-recovery
+
+          ls -l "$dist"
+
+      - name: Manifest, checksums and release notes
+        run: |
+          set -eu
+          dist="$RUNNER_TEMP/dist"
+          python3 - "$dist" <<'PY'
+          import hashlib, json, os, sys, time
+
+          dist = sys.argv[1]
+          files = {}
+          for name in sorted(os.listdir(dist)):
+              path = os.path.join(dist, name)
+              if not os.path.isfile(path):
+                  continue
+              with open(path, "rb") as fh:
+                  body = fh.read()
+              files[name] = {
+                  "size": len(body),
+                  "sha256": hashlib.sha256(body).hexdigest(),
+              }
+
+          manifest = {
+              "project": "boot-sg350h",
+              "snapshot": os.environ["TS"],
+              "commit": os.environ["FULL"],
+              "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "files": files,
+          }
+          with open(os.path.join(dist, "manifest.json"), "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2, ensure_ascii=False)
+              fh.write("\n")
+          print("manifest.json:", len(files), "files")
+          PY
+
+          (
+            cd "$dist"
+            for f in *; do
+              case "$f" in SHA256SUMS-*) continue ;; esac
+              [ -f "$f" ] || continue
+              sha256sum "$f"
+            done > "SHA256SUMS-$TS.txt"
+          )
+
+          {
+            echo "# boot-sg350h snapshot $TS UTC"
+            echo
+            echo "commit \`$FULL\`"
+            echo
+            echo "## 产物"
+            echo
+            echo "- \`boot-sg350h-$TS-$SHA.tar.gz\` — 源码快照（补丁、注入 blob、文档）"
+            echo "- \`zxboot_stage2-$TS.bin\` / \`zxboot_stage2_sk-d840n-$TS.bin\` — 注入代码（832 / 866 字节）"
+            echo "- \`zxboot_stage2-$TS.json\` / \`zxboot_stage2_sk-d840n-$TS.json\` — 符号与 hook 地址表"
+            echo "- \`patches-$TS.tar.gz\` — 相对 ZWRT \`next\` 的补丁快照"
+            echo "- \`SHA256SUMS-$TS.txt\` / \`manifest.json\` — 校验值"
+            echo
+            echo "## 校验"
+            echo
+            echo '```sh'
+            echo "shasum -a 256 -c SHA256SUMS-$TS.txt"
+            echo '```'
+            echo
+            echo "CI 已用 clang 重新汇编两份 \`.S\`，并与提交的 blob 逐字节比对通过。"
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release create "snapshot-$TS" "$RUNNER_TEMP"/dist/* \
+            --target "$FULL" \
+            --title "snapshot $TS UTC · $SHA" \
+            --notes-file "$RUNNER_TEMP/notes.md"

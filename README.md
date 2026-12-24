@@ -91,6 +91,28 @@ install.sh --check --json   # 给脚本用
 | `restore.sh --verify/--apply` | 校验 / 还原备份包 |
 | `check.sh [--json]` | 只读体检 |
 
+## 发布
+
+每次推 `main` 自动打一个快照 Release（也可在 Actions 里手动触发）。tag 与产物名都带 UTC 时间戳
+`YYYYMMDD-HHMMSS`，字典序就是时间序，列表里越靠上越新。
+
+```
+snapshot-20261224-111757
+├─ boot-sg350h-20261224-111757-2199e2d.tar.gz      源码快照（补丁、blob、文档）
+├─ patches-20261224-111757.tar.gz                  补丁快照
+├─ zxboot_stage2-20261224-111757.bin               SG350H 注入代码
+├─ zxboot_stage2_sk-d840n-20261224-111757.bin      SK-D840N 注入代码
+├─ zxboot_stage2*-20261224-111757.json             hook 地址表
+└─ SHA256SUMS-20261224-111757.txt / manifest.json  校验值
+```
+
+```sh
+shasum -a 256 -c SHA256SUMS-*.txt
+```
+
+CI 会用 clang 重新汇编两份 `.S`，与仓库里提交的 blob 逐字节比对，不一致直接失败——所以
+Release 里的二进制一定和源码对得上。
+
 ## 注意
 
 - 刷写 boot 相关擦除块时断电需要串口（BTL/xmodem）恢复，请先备好原厂 boot dump 与串口工具。
