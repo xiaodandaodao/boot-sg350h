@@ -21,6 +21,73 @@
 - **还原得准**：备份包先只读校验（板卡、长度、厂商标头 CRC32、SHA-256），摘要确认后才写入。
 - **看得清**：只读体检，逐项检查引导区、补丁标记、启动计数、恢复槽。
 
+## 刷写 U-Boot
+
+这里的「U-Boot」不是另编一套，而是给原厂 zxboot 打阶段二补丁的 **2 MiB boot 镜像**：只改
+存放注入代码、hook 和版本串的三个擦除块，块 0（BootROM 头 + BTL）与 env 保持原样。
+
+| 板卡 | 改写的擦除块 | 版本串 |
+|---|---|---|
+| STAR SG350H | 1 / 3 / 6 | `SGUV2.0.0B08` |
+| 创维 SK-D840N | 1 / 3 / 4 | `rec308776` |
+
+### 1. 先备份、先备串口
+
+```sh
+sg350h-backup -o /tmp/share      # 正常系统里跑，含 boot 分区
+```
+
+每台设备的 env 和坏块信息都在自己的 boot dump 里，**不要拿别人的 dump 代替**。串口线 +
+BTL xmodem 是刷坏后唯一的救砖手段，动手前先确认能连上。
+
+### 2. 生成补丁镜像（电脑上离线做）
+
+```sh
+python3 target/linux/zte/sg350h-recovery/zxboot_patch.py stage2 \
+    <你的-boot-mtd0.bin> /tmp/boot-stage2-2m.bin
+python3 target/linux/zte/sg350h-recovery/zxboot_patch.py verify-stage2 \
+    /tmp/boot-stage2-2m.bin
+```
+
+`<你的-boot-mtd0.bin>` 是 2 MiB 原厂 dump（`/dev/mtd0` 或编程器读出）；板卡默认按镜像自动
+识别。`verify-stage2` 核对版本串、注入代码和 hook，全过再往下走。注入 blob 随仓库提供，
+不需要自己汇编。
+
+### 3. TFTP 启动新 initramfs
+
+串口进原厂 U-Boot，`tftpboot` 新构建的 `initramfs.itb` 后 `bootm`——只在内存里跑，不写闪存。
+起来后确认分区已经变了：
+
+```sh
+cat /proc/mtd        # 应出现 recovery 分区，ubi 为缩减后大小
+```
+
+### 4. 写入
+
+```sh
+sh /usr/share/sg350h-recovery/install.sh \
+    --recovery /tmp/recovery.bin \
+    --boot /tmp/boot-stage2-2m.bin
+
+sysupgrade -n /tmp/sysupgrade.bin
+```
+
+`--boot` 只接受 initramfs 环境，正常系统里会直接拒绝。写之前会先校验镜像的版本串、注入代码和
+hook；顺序是先写 recovery 槽、再写 boot 的三个擦除块，写完 sync 并清空 bootmeta；
+`sysupgrade -n` 负责 kernel1 和缩减后的 UBI。
+**全程不要断电**：写 boot 块时断电只能串口 xmodem 把原厂 dump 写回去重来。
+
+### 5. 确认
+
+重启后：
+
+```sh
+recovery-request --status     # 版本串、bootmeta、恢复槽状态
+recovery-request              # 置标志重启，能进恢复页就成功了
+```
+
+首次迁移为什么必须先 TFTP 起新 initramfs、不能直接 `sysupgrade`，见 `docs/build.md`。
+
 ## 如何使用
 
 ### 1. 进恢复页
