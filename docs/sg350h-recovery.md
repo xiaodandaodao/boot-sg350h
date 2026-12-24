@@ -1,6 +1,6 @@
 # SG350H Web 恢复框架（zxboot 极简补丁 + kernel0 initramfs 恢复槽）
 
-状态：**阶段二代码与离线验证已完成（未构建固件、未刷写、未上机、未推送）**
+状态：**阶段二代码与离线验证已完成（未构建固件、未刷写、未上机）**
 分支：`sg350h-recovery`（基于 `next`）
 
 > 本文为 STAR SG350H 的设计与参数。Skyworth SK-D840N（164 MiB UBI / bootmeta block 13 /
@@ -11,7 +11,7 @@
 
 - **原厂 zxboot** 只做极小补丁：复用 U-Boot 镜像内部空闲 cave 放入约 0.8 KiB 注入代码，
   改两条指令做 hook，实现 bootmeta 计数 + RESET 键触发 + 向 bootargs 注入恢复标记；
-  正常启动仍走 `kernel1` + UBI，不引入 mainline U-Boot。
+  正常启动仍走 `kernel1` + UBI。
 - **恢复 Linux（initramfs）** 内完成重活：LAN 192.168.1.1 + DHCP、静态 Web 页面、
   上传 `sysupgrade.bin`、SHA-256 校验、校验镜像并刷写 `kernel1 + UBI`、清引导计数、重启。
 - **分区调整**：把原 `ubiconcat0`（32 MiB，原厂 kernel0）改成独立 `recovery` 分区作为恢复槽；
@@ -245,6 +245,8 @@ U-Boot 自身 `mtdparts`（env 中可见）包含 `boot 2048k@0x0`、`kernel0 32
   - pinctrl bank0 寄存器 0x10e20000，p0-14 mux 位 `[30:29]`，GPIO mux 值 1 → 清 `0x60000000` 后置 `0x20000000`；
   - gpio0 基址 0x10d10000：`DIR` u16 @+0x00 清 bit0 为输入；`DATA` u16 @+0x14 bit0 为 0 表示按下；
   - 首次采样按下后，用 `cntfrq_el0/5`（约 200 ms）忙等再次采样确认；`cntfrq_el0` 为 0 时直接判未按。
+  - 只在启动早期判定**一次**，之后不再看该引脚；因此操作要求是「先按住再上电」，按住 4–5 秒
+    只是保证采样点落在按住期间，并不会改变判定逻辑或额外延长启动时间。
   - 注意：直接读写这两个寄存器以及时钟计数在 zxboot 阶段的行为尚未实机验证。
 - **BootROM/安全启动**：原厂 BootROM 头含 RSA2048 描述；反汇编 `is_secure` 非安全路径返回 0 时跳过验签，
   但修改 U-Boot 代码是否被 BootROM 接受**必须先用 1 字节版本补丁在串口实测确认**（需用户许可）。
@@ -387,7 +389,8 @@ sg350h-backup-sg350h-20261224-101500/
    `ubi` 大小为 179 MiB；不写 NAND 先检查 `/proc/mtd`。
 3. **安装阶段二**：运行 `install.sh --recovery ... --boot ...` 后，读取 boot 块 1/3/6 与 block 11
    校验；再 `sysupgrade -n` 写 kernel1 + 179 MiB UBI。
-4. **触发测试**：正常启动检查 bootmeta 计数/30 s 清零日志；按 RESET 上电应进入恢复 Web；
+4. **触发测试**：正常启动检查 bootmeta 计数/30 s 清零日志；先按住 RESET 再上电（保持 4–5 秒）
+   应进入恢复 Web；
    连续 3 次中断正常启动应自动进恢复；恢复 Web 上传 sysupgrade 后应清计数并正常重启。
 5. **坏 kernel1 回退**：擦除 kernel1 头部（在用户许可下）确认原厂切槽逻辑进入 recovery。
 

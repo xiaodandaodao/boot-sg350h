@@ -3,8 +3,8 @@
 给 ZX279133 路由器（STAR SG350H、创维 SK-D840N）加一个**断电也进得去的 Web 恢复页**：
 固件刷坏了不用拆机，浏览器里重新刷写、导出备份、或从备份还原。
 
-实现方式是给原厂 zxboot 打一个约 0.8 KiB 的补丁（不是移植 mainline U-Boot），恢复系统跑在
-原 `ubiconcat0` 位置的 32 MiB `recovery` 槽里，与正常固件完全独立。
+实现方式是给原厂 zxboot 打一个约 0.8 KiB 的补丁，恢复系统跑在原 `ubiconcat0` 位置的
+32 MiB `recovery` 槽里，与正常固件完全独立。
 
 ## 支持的板卡
 
@@ -31,10 +31,13 @@
 | 方式 | 操作 |
 |---|---|
 | 正常系统主动进 | `recovery-request`（会立即重启；`--no-reboot` 只置标志） |
-| 长按 RESET 上电 | 按住 RESET 约 1 秒再上电，松开后等 20–30 秒 |
+| 按住 RESET 上电 | **先按住不放**，再上电，保持 4–5 秒后松开，等 20–30 秒 |
 | 启动失败兜底 | 连续 3 次启动失败后自动进恢复（`max_tries=3`） |
 
 请求写在 bootmeta 的 flags 位里，写完就断电也不会丢。
+
+RESET 的判定只在启动早期做一次（约 200 ms 去抖确认），所以关键是**上电瞬间已经按住**；
+按住 4–5 秒只是让采样点一定落在按住期间，上电后再按通常来不及。
 
 ### 2. 刷写固件
 
@@ -104,5 +107,4 @@ install.sh --check --json   # 给脚本用
 ## 来源与许可
 
 - 基线：`xiaodandaodao/ZWRT` 的 `next` 分支（`58d2e9de`）
-- 不含 `ASDguy9527/Syzygy` 的代码；未移植 mainline U-Boot
 - GPL-2.0（见 `LICENSES/GPL-2.0`）
