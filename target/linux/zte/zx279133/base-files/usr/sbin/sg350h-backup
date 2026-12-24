@@ -1,0 +1,68 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Create a recovery backup package from the running firmware.
+#
+# Includes the boot partition, the recovery slot and (when running the normal
+# firmware) the configuration overlay, so the device can be put back exactly as
+# it was from the Web recovery page or restore.sh.
+#
+# Usage:
+#   sg350h-backup                 write to /tmp/sg350h-recovery
+#   sg350h-backup -o /tmp/share   write the package into another directory
+#   sg350h-backup --no-config     skip the configuration bundle
+#
+# The package path is printed on stdout; everything else goes to stderr.
+
+set -u
+
+. /usr/share/sg350h-recovery/common.sh
+
+PROG=sg350h-backup
+OUT_DIR=""
+WITH_CONFIG=1
+
+usage() {
+	awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+}
+
+die() {
+	echo "$PROG: $*" >&2
+	exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	-o|--out) OUT_DIR="$2"; shift 2 ;;
+	--no-config) WITH_CONFIG=0; shift ;;
+	-h|--help) usage; exit 0 ;;
+	*) die "unknown argument: $1 (try --help)" ;;
+	esac
+done
+
+[ "$(id -u)" = 0 ] || die "must run as root"
+sg350h_board_match || die "unsupported board (need star,sg350h or skyworth,sk-d840n)"
+
+mkdir -p "$SG350H_RECOVERY_TMP" || die "cannot create $SG350H_RECOVERY_TMP"
+OUT_DIR="${OUT_DIR:-$SG350H_RECOVERY_TMP}"
+mkdir -p "$OUT_DIR" || die "cannot create $OUT_DIR"
+
+set --
+[ "$WITH_CONFIG" = 1 ] && set -- "$@" --with-config
+set -- "$@" --out "$OUT_DIR"
+
+PKG="$("$SG350H_RECOVERY_DIR/backup.sh" "$@")" || die "backup failed"
+[ -f "$PKG" ] || die "backup produced no package"
+
+SIZE="$(wc -c < "$PKG" | tr -d ' ')"
+echo "package: $(sg350h_human_size "$SIZE")  $PKG" >&2
+cat <<EOF >&2
+
+copy it off the device, for example:
+  scp root@192.168.1.1:'$PKG' .
+
+restore from the Web page (刷写 → 还原), or on the device:
+  restore.sh --verify '$PKG'
+  restore.sh --apply  '$PKG'
+EOF
+
+echo "$PKG"

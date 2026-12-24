@@ -1,0 +1,98 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Request exactly one boot into the ZX279133 Web recovery environment.
+#
+# The request is a flag in the zxboot bootmeta block, so it survives a power
+# cut between the write and the reboot, and zxboot consumes it on the next
+# start (recovery then clears the counter when it comes up).
+#
+# Usage:
+#   recovery-request              set the flag and reboot now
+#   recovery-request --no-reboot  set the flag only, reboot yourself later
+#   recovery-request --cancel     clear a pending request
+#   recovery-request --status     show bootmeta and recovery slot state
+#
+# Run this from the normal firmware; it refuses to run inside recovery.
+
+set -u
+
+. /usr/share/sg350h-recovery/common.sh
+
+PROG=recovery-request
+ACTION=set
+REBOOT=1
+
+usage() {
+	awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
+}
+
+die() {
+	echo "$PROG: $*" >&2
+	exit 1
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	--no-reboot) REBOOT=0; shift ;;
+	--cancel) ACTION=cancel; shift ;;
+	--status) ACTION=status; shift ;;
+	-h|--help) usage; exit 0 ;;
+	*) die "unknown argument: $1 (try --help)" ;;
+	esac
+done
+
+[ "$(id -u)" = 0 ] || die "must run as root"
+sg350h_board_match || die "unsupported board (need star,sg350h or skyworth,sk-d840n)"
+
+case "$ACTION" in
+status)
+	sg350h_bootmeta_refresh || die "bootmeta block is unreadable"
+	echo "board:        $(sg350h_board_label)"
+	echo "boot meta:    block $(sg350h_bootmeta_block) @ $(sg350h_bootmeta_off)"
+	printf 'state:        %s\n' "$([ "$BM_VALID" = 1 ] && echo valid || echo 'blank/invalid (zxboot will re-initialise)')"
+	printf 'tries:        %s/%s\n' "$BM_TRIES" "$BM_MAX"
+	printf 'flags:        %s%s%s\n' "$BM_FLAGS" \
+		"$([ "$BM_FORCE" = 1 ] && echo ' (force)' || true)" \
+		"$([ "$BM_REQUEST" = 1 ] && echo ' (recovery requested)' || true)"
+	printf 'crc:          %s (stored %s, %s)\n' "$BM_CRC" "$BM_CRC_STORED" \
+		"$([ "$BM_CRC_OK" = 1 ] && echo ok || echo mismatch)"
+	if REC_DEV="$(sg350h_mtd_dev recovery)"; then
+		if sg350h_slot_info "$REC_DEV"; then
+			printf 'recovery:     %s %s / %s\n' \
+				"$([ "$SLOT_FIT" = 1 ] && echo 'FIT image' || echo 'no FIT image')" \
+				"$(sg350h_human_size "${SLOT_USED:-0}")" \
+				"$(sg350h_human_size "$(sg350h_mtd_attr recovery size)")"
+		else
+			echo "recovery:     header unreadable"
+		fi
+	else
+		echo "recovery:     partition missing (old layout?)"
+	fi
+	exit 0
+	;;
+cancel)
+	sg350h_bootmeta_write "$SG350H_BOOTMETA_CLEAR_IMG" || die "failed to clear bootmeta"
+	sg350h_bootmeta_refresh >/dev/null 2>&1 || true
+	[ "${BM_REQUEST:-0}" = 0 ] || die "flag still set after write"
+	echo "pending recovery request cleared"
+	exit 0
+	;;
+esac
+
+sg350h_is_recovery && die "already inside the recovery environment"
+
+sg350h_bootmeta_write "$SG350H_BOOTMETA_REQUEST_IMG" || die "failed to write bootmeta"
+sg350h_bootmeta_refresh >/dev/null 2>&1 || die "bootmeta unreadable after write"
+[ "${BM_REQUEST:-0}" = 1 ] || die "request flag did not stick (flags=$BM_FLAGS)"
+
+echo "recovery requested for the next boot (board=$(sg350h_board_id))"
+echo "the device will serve http://192.168.1.1/ with DHCP on br-lan"
+
+if [ "$REBOOT" = 1 ]; then
+	echo "rebooting in 3s — press Ctrl-C to stay"
+	sleep 3
+	sync
+	reboot
+else
+	echo "reboot when ready: sync && reboot"
+fi

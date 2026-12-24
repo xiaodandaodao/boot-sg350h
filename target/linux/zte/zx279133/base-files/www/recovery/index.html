@@ -2,457 +2,997 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ZX279133 恢复中心</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>恢复中心 · ZX279133</title>
 <style>
   :root {
-    --bg: #0b1020;
-    --panel: #121a2e;
-    --panel-2: #18233d;
-    --line: #263558;
-    --text: #e6edf7;
-    --muted: #8ea0bf;
-    --accent: #4c8dff;
-    --accent-2: #28c7a7;
-    --warn: #ffb454;
-    --danger: #ff5d6c;
-    --ok: #3ddc97;
+    --bg: #fbfbfd;
+    --bg-elev: #ffffff;
+    --text: #1d1d1f;
+    --text-2: #6e6e73;
+    --text-3: #86868b;
+    --hair: rgba(0, 0, 0, .08);
+    --hair-strong: rgba(0, 0, 0, .14);
+    --fill: rgba(118, 118, 128, .10);
+    --fill-2: rgba(118, 118, 128, .16);
+    --accent: #0071e3;
+    --accent-hover: #0077ed;
+    --ok: #1d9a45;
+    --warn: #b06b00;
+    --danger: #d70015;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .04), 0 14px 32px -16px rgba(0, 0, 0, .18);
+    --shadow-lift: 0 2px 6px rgba(0, 0, 0, .06), 0 22px 44px -20px rgba(0, 0, 0, .24);
+    --radius: 22px;
+    --radius-s: 14px;
+    --thumb: #ffffff;
   }
-  * { box-sizing: border-box; }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #000000;
+      --bg-elev: #1c1c1e;
+      --text: #f5f5f7;
+      --text-2: #a1a1a6;
+      --text-3: #8e8e93;
+      --hair: rgba(255, 255, 255, .10);
+      --hair-strong: rgba(255, 255, 255, .18);
+      --fill: rgba(118, 118, 128, .24);
+      --fill-2: rgba(118, 118, 128, .32);
+      --accent: #0a84ff;
+      --accent-hover: #3b9bff;
+      --ok: #30d158;
+      --warn: #ff9f0a;
+      --danger: #ff453a;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .5), 0 18px 40px -20px rgba(0, 0, 0, .8);
+      --shadow-lift: 0 2px 8px rgba(0, 0, 0, .6), 0 26px 50px -22px rgba(0, 0, 0, .9);
+      --thumb: rgba(255, 255, 255, .18);
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
   html, body { margin: 0; padding: 0; }
   body {
-    background: radial-gradient(1200px 600px at 20% -10%, #1b2a4d 0%, var(--bg) 55%) fixed;
+    background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    line-height: 1.55;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro SC",
+                 "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+    font-size: 15px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    letter-spacing: -0.01em;
     min-height: 100vh;
   }
-  .wrap { max-width: 1040px; margin: 0 auto; padding: 28px 18px 48px; }
-  header { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; flex-wrap: wrap; }
-  .logo {
-    width: 44px; height: 44px; border-radius: 12px;
-    background: linear-gradient(135deg, var(--accent), var(--accent-2));
-    display: flex; align-items: center; justify-content: center;
-    font-weight: 800; font-size: 18px; color: #071021;
-    box-shadow: 0 8px 24px rgba(76, 141, 255, .35);
-  }
-  h1 { font-size: 21px; margin: 0; letter-spacing: .3px; }
-  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
-  .pill {
-    margin-left: auto; display: inline-flex; align-items: center; gap: 8px;
-    background: rgba(61, 220, 151, .12); color: var(--ok);
-    border: 1px solid rgba(61, 220, 151, .35);
-    border-radius: 999px; padding: 6px 12px; font-size: 13px;
-  }
-  .pill i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); animation: pulse 1.6s infinite; }
-  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
 
-  .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px; }
-  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; min-width: 0; }
-  .stat .k { color: var(--muted); font-size: 12px; }
-  .stat .v { font-size: 15px; font-weight: 600; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .span2 { grid-column: span 2; }
-  .span3 { grid-column: span 3; }
-
-  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px; }
-  .card h2 { font-size: 15px; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
-  .step {
-    display: inline-flex; width: 22px; height: 22px; border-radius: 50%;
-    background: var(--accent); color: #061024; align-items: center; justify-content: center;
-    font-size: 12px; font-weight: 800;
+  /* ---------- nav ---------- */
+  .nav {
+    position: sticky; top: 0; z-index: 20;
+    background: var(--bg);
+    background: color-mix(in srgb, var(--bg) 78%, transparent);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--hair);
   }
-  .hint { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+  .nav-in {
+    max-width: 820px; margin: 0 auto; padding: 10px 22px;
+    display: flex; align-items: center; gap: 10px; font-size: 13px;
+  }
+  .nav .mark {
+    width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center;
+    background: var(--text); color: var(--bg); font-size: 11px; font-weight: 700;
+    letter-spacing: 0;
+  }
+  .nav b { font-weight: 600; letter-spacing: -0.01em; }
+  .nav .sep { color: var(--text-3); }
+  .nav .mode { color: var(--text-2); }
+  .nav .live {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+    color: var(--ok); font-weight: 500;
+  }
+  .nav .live i {
+    width: 7px; height: 7px; border-radius: 50%; background: currentColor;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent);
+  }
+  .nav .live.busy { color: var(--accent); }
+  .nav .live.busy i { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); animation: pulse 1.4s ease-in-out infinite; }
+  .nav .live.off { color: var(--danger); }
+  @keyframes pulse { 50% { opacity: .35; } }
 
+  /* ---------- layout ---------- */
+  main { max-width: 820px; margin: 0 auto; padding: 0 22px 96px; }
+  .hero { padding: 56px 0 30px; }
+  .eyebrow {
+    font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+    color: var(--text-3); margin: 0 0 10px;
+  }
+  h1 {
+    font-size: clamp(34px, 6vw, 46px); line-height: 1.06; letter-spacing: -0.025em;
+    font-weight: 600; margin: 0 0 12px;
+  }
+  .lede { font-size: 18px; line-height: 1.45; color: var(--text-2); margin: 0; max-width: 34em; letter-spacing: -0.012em; }
+  .facts {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px;
+  }
+  .fact {
+    font-size: 13px; color: var(--text-2);
+    background: var(--fill); border-radius: 999px; padding: 6px 12px;
+    white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .fact b { color: var(--text); font-weight: 500; }
+
+  /* ---------- segmented ---------- */
+  .segmented {
+    position: relative; display: flex; gap: 2px; padding: 3px; margin: 8px 0 22px;
+    background: var(--fill); border-radius: 12px; overflow: hidden;
+  }
+  .segmented button {
+    position: relative; z-index: 1; flex: 1 1 0; min-width: 0;
+    appearance: none; border: 0; background: transparent; color: var(--text-2);
+    font: inherit; font-size: 14px; font-weight: 500; padding: 8px 6px;
+    border-radius: 9px; cursor: pointer; transition: color .22s ease;
+    white-space: nowrap;
+  }
+  .segmented button[aria-selected="true"] { color: var(--text); }
+  .segmented .thumb {
+    position: absolute; z-index: 0; top: 3px; bottom: 3px; left: 0; width: 0;
+    background: var(--thumb); border-radius: 9px; box-shadow: 0 1px 3px rgba(0,0,0,.10), 0 0 0 .5px var(--hair);
+    transition: transform .28s cubic-bezier(.32, .72, 0, 1), width .28s cubic-bezier(.32, .72, 0, 1);
+  }
+
+  /* ---------- cards ---------- */
+  .card {
+    background: var(--bg-elev); border: 1px solid var(--hair); border-radius: var(--radius);
+    box-shadow: var(--shadow); padding: 28px; margin-bottom: 18px;
+  }
+  .card.tight { padding: 22px 24px; }
+  .card h2 { font-size: 19px; line-height: 1.25; letter-spacing: -0.018em; font-weight: 600; margin: 0 0 6px; }
+  .card p { margin: 0 0 16px; color: var(--text-2); font-size: 14.5px; line-height: 1.55; }
+  .card p:last-child { margin-bottom: 0; }
+  .card code, .mono {
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: .92em; background: var(--fill); border-radius: 5px; padding: 1px 5px;
+  }
+
+  .panel { display: none; animation: rise .32s cubic-bezier(.32, .72, 0, 1); }
+  .panel.on { display: block; }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+  /* ---------- drop ---------- */
   .drop {
-    border: 2px dashed #34507f; border-radius: 12px; padding: 26px 14px;
-    text-align: center; cursor: pointer; transition: .15s; background: rgba(76, 141, 255, .04);
+    display: block; text-align: center; cursor: pointer; padding: 40px 24px;
+    border: 1.5px dashed var(--hair-strong); border-radius: var(--radius-s);
+    transition: border-color .2s ease, background .2s ease, transform .2s ease;
+    background: transparent;
   }
-  .drop:hover, .drop.over { border-color: var(--accent); background: rgba(76, 141, 255, .10); }
-  .drop strong { display: block; font-size: 15px; margin-bottom: 4px; }
-  .drop span { color: var(--muted); font-size: 13px; }
+  .drop:hover, .drop.over {
+    border-color: var(--accent); background: color-mix(in srgb, var(--accent) 5%, transparent);
+  }
+  .drop.over { transform: scale(1.005); }
   .drop input { display: none; }
-  .fileinfo { margin-top: 12px; font-size: 13px; color: var(--muted); word-break: break-all; }
-  .fileinfo b { color: var(--text); font-weight: 600; }
+  .drop .ico { color: var(--text-3); margin-bottom: 12px; }
+  .drop:hover .ico, .drop.over .ico { color: var(--accent); }
+  .drop strong { display: block; font-size: 16px; font-weight: 500; margin-bottom: 4px; }
+  .drop span { color: var(--text-3); font-size: 13px; }
 
-  .bar { height: 8px; background: #0a1224; border-radius: 99px; overflow: hidden; margin-top: 12px; display: none; }
-  .bar.show { display: block; }
-  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .15s; }
-
-  .warnbox {
-    background: rgba(255, 180, 84, .08); border: 1px solid rgba(255, 180, 84, .35);
-    color: #ffd9a3; border-radius: 10px; padding: 10px 12px; font-size: 13px; margin-bottom: 14px;
-  }
-  .btn {
-    appearance: none; border: 0; border-radius: 10px; padding: 11px 18px; font-size: 14px;
-    font-weight: 700; cursor: pointer; color: #fff; background: #2c3a5c; transition: .15s;
-  }
-  .btn:hover:not(:disabled) { filter: brightness(1.1); }
-  .btn:disabled { opacity: .45; cursor: not-allowed; }
-  .btn.primary { background: linear-gradient(135deg, var(--accent), #3b6fe0); }
-  .btn.danger { background: linear-gradient(135deg, #e2485a, #c93b4d); }
-  .btn.ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
+  /* ---------- buttons ---------- */
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  .grow { flex: 1 1 auto; }
+  input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
+  .row.end { justify-content: flex-end; }
+  .btn {
+    appearance: none; border: 0; cursor: pointer; font: inherit; font-size: 15px; font-weight: 500;
+    padding: 11px 22px; border-radius: 999px; letter-spacing: -0.01em;
+    transition: background .18s ease, transform .12s ease, opacity .18s ease;
+    display: inline-flex; align-items: center; gap: 8px; justify-content: center;
+  }
+  .btn:active:not(:disabled) { transform: scale(.975); }
+  .btn:disabled { opacity: .38; cursor: not-allowed; }
+  .btn.primary { background: var(--accent); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn.secondary { background: var(--fill); color: var(--text); }
+  .btn.secondary:hover:not(:disabled) { background: var(--fill-2); }
+  .btn.danger { background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); }
+  .btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 20%, transparent); }
+  .btn.link { background: none; color: var(--accent); padding: 6px 0; }
+  .btn.wide { width: 100%; }
 
-  .logcard { margin-bottom: 16px; }
-  .loghead { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-  .loghead h2 { margin: 0; }
-  .badge { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #22304f; color: var(--muted); }
-  .badge.run { background: rgba(76, 141, 255, .18); color: #9fc0ff; }
-  .badge.ok { background: rgba(61, 220, 151, .15); color: var(--ok); }
-  .badge.err { background: rgba(255, 93, 108, .15); color: #ff9aa4; }
+  /* ---------- progress ---------- */
+  .bar { height: 3px; background: var(--fill); border-radius: 3px; overflow: hidden; margin: 16px 0 0; opacity: 0; transition: opacity .2s; }
+  .bar.on { opacity: 1; }
+  .bar i { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width .2s linear; }
+
+  /* ---------- status list ---------- */
+  .kv { display: grid; grid-template-columns: minmax(96px, auto) 1fr; gap: 8px 18px; font-size: 14px; }
+  .kv dt { color: var(--text-3); }
+  .kv dd { margin: 0; color: var(--text); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+  .note {
+    display: flex; gap: 10px; align-items: flex-start;
+    background: rgba(176, 107, 0, .08);
+    background: color-mix(in srgb, var(--warn) 9%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn) 22%, transparent);
+    color: var(--text); border-radius: var(--radius-s); padding: 12px 14px;
+    font-size: 13.5px; line-height: 1.5; margin: 16px 0 0;
+  }
+  .note.info { background: rgba(0, 113, 227, .06); background: color-mix(in srgb, var(--accent) 7%, transparent); border-color: color-mix(in srgb, var(--accent) 20%, transparent); }
+  .note.danger { background: color-mix(in srgb, var(--danger) 8%, transparent); border-color: color-mix(in srgb, var(--danger) 22%, transparent); }
+  .note svg { flex: none; margin-top: 2px; color: var(--warn); }
+  .note.info svg { color: var(--accent); }
+  .note.danger svg { color: var(--danger); }
+
+  .fileline {
+    display: flex; align-items: center; gap: 12px; padding: 14px 16px; margin-top: 14px;
+    background: var(--fill); border-radius: var(--radius-s); font-size: 13.5px;
+  }
+  .fileline .name { font-weight: 500; overflow-wrap: anywhere; }
+  .fileline .meta { color: var(--text-3); margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .fileline .check { color: var(--ok); flex: none; }
+
+  /* ---------- checks ---------- */
+  .checks { list-style: none; margin: 0; padding: 0; }
+  .checks li {
+    display: flex; gap: 12px; align-items: flex-start; padding: 13px 0;
+    border-top: 1px solid var(--hair);
+  }
+  .checks li:first-child { border-top: 0; }
+  .checks .dot { flex: none; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; margin-top: 1px; }
+  .checks .dot.ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+  .checks .dot.bad { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
+  .checks .t { font-size: 14px; }
+  .checks .t b { font-weight: 500; display: block; }
+  .checks .t span { color: var(--text-3); font-size: 12.5px; }
+
+  .steps {
+    counter-reset: step; list-style: none; margin: 20px 0 0; padding: 0;
+    display: grid; gap: 10px;
+  }
+  .steps li {
+    counter-increment: step; position: relative; padding-left: 34px;
+    font-size: 13.5px; color: var(--text-2); line-height: 1.5;
+  }
+  .steps li::before {
+    content: counter(step); position: absolute; left: 0; top: 0;
+    width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center;
+    background: var(--fill); color: var(--text); font-size: 12px; font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .steps li b { color: var(--text); font-weight: 500; }
+
+  /* ---------- log ---------- */
+  .logcard { padding: 0; overflow: hidden; }
+  .loghead {
+    display: flex; align-items: center; gap: 10px; padding: 18px 24px;
+    border-bottom: 1px solid var(--hair);
+  }
+  .loghead h2 { font-size: 16px; margin: 0; font-weight: 600; }
+  .badge {
+    font-size: 12px; font-weight: 500; padding: 3px 9px; border-radius: 999px;
+    background: var(--fill); color: var(--text-2);
+  }
+  .badge.run { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+  .badge.ok { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+  .badge.err { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
   pre#log {
-    margin: 0; background: #070c18; border: 1px solid #1c2944; border-radius: 10px;
-    padding: 12px 14px; font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    color: #bfd0ea; min-height: 130px; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+    margin: 0; padding: 18px 24px; min-height: 132px; max-height: 340px; overflow: auto;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12.5px; line-height: 1.6; color: var(--text-2); white-space: pre-wrap; word-break: break-all;
+    background: transparent;
   }
 
-  footer { color: var(--muted); font-size: 12.5px; text-align: center; margin-top: 22px; }
+  footer { max-width: 820px; margin: 0 auto; padding: 0 22px 44px; color: var(--text-3); font-size: 12.5px; }
+  footer p { margin: 0 0 4px; }
+
+  /* ---------- toast ---------- */
   .toast {
-    position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%) translateY(20px);
-    background: #1c2a48; border: 1px solid var(--line); color: var(--text);
-    padding: 10px 16px; border-radius: 10px; font-size: 13.5px; opacity: 0;
-    transition: .25s; pointer-events: none; max-width: 90vw; box-shadow: 0 12px 32px rgba(0,0,0,.45);
+    position: fixed; left: 50%; bottom: max(24px, env(safe-area-inset-bottom)); z-index: 50;
+    transform: translate(-50%, 16px); opacity: 0; pointer-events: none;
+    background: color-mix(in srgb, var(--bg-elev) 92%, transparent);
+    -webkit-backdrop-filter: blur(20px) saturate(180%); backdrop-filter: blur(20px) saturate(180%);
+    border: 1px solid var(--hair); box-shadow: var(--shadow-lift);
+    color: var(--text); font-size: 13.5px; padding: 11px 18px; border-radius: 999px;
+    max-width: min(90vw, 520px); text-align: center;
+    transition: opacity .24s ease, transform .24s cubic-bezier(.32,.72,0,1);
   }
-  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); }
 
-  @media (max-width: 820px) {
-    .grid { grid-template-columns: repeat(2, 1fr); }
-    .span2, .span3 { grid-column: span 2; }
-    .cols { grid-template-columns: 1fr; }
-    .pill { margin-left: 0; }
+  /* ---------- sheet (confirm) ---------- */
+  .sheet-back {
+    position: fixed; inset: 0; z-index: 40; display: none;
+    background: rgba(0, 0, 0, .32); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+    align-items: center; justify-content: center; padding: 20px;
+  }
+  .sheet-back.on { display: flex; animation: fade .2s ease; }
+  @keyframes fade { from { opacity: 0; } }
+  .sheet {
+    width: min(420px, 100%); background: var(--bg-elev); border-radius: 20px;
+    box-shadow: var(--shadow-lift); padding: 26px; animation: pop .26s cubic-bezier(.32,.72,0,1);
+  }
+  @keyframes pop { from { opacity: 0; transform: scale(.96); } }
+  .sheet h3 { margin: 0 0 8px; font-size: 17px; font-weight: 600; letter-spacing: -0.015em; }
+  .sheet p { margin: 0 0 20px; color: var(--text-2); font-size: 14px; line-height: 1.55; }
+  .sheet .row { justify-content: flex-end; }
+
+  @media (max-width: 560px) {
+    main { padding: 0 16px 90px; }
+    .hero { padding: 36px 0 22px; }
+    .card { padding: 22px; }
+    .loghead, pre#log { padding-left: 18px; padding-right: 18px; }
+    .segmented button { font-size: 13.5px; }
+    .lede { font-size: 16.5px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { animation-duration: .001ms !important; transition-duration: .001ms !important; }
   }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div class="logo">Z</div>
-    <div>
-      <h1>ZX279133 恢复中心</h1>
-      <div class="sub" id="st-board">Web Recovery · SG350H / SK-D840N · ZX279133</div>
-    </div>
-    <div class="pill"><i></i>恢复模式在线</div>
-  </header>
 
-  <section class="grid">
-    <div class="stat span2"><div class="k">固件版本</div><div class="v" id="st-version">—</div></div>
-    <div class="stat span2"><div class="k">内核</div><div class="v" id="st-kernel">—</div></div>
-    <div class="stat span2"><div class="k">运行时间</div><div class="v" id="st-uptime">—</div></div>
-    <div class="stat span3"><div class="k">可用内存 / 总内存</div><div class="v" id="st-mem">—</div></div>
-    <div class="stat span3"><div class="k">已上传固件</div><div class="v" id="st-fw">未上传</div></div>
+<div class="nav">
+  <div class="nav-in">
+    <span class="mark">Z</span>
+    <b>恢复中心</b>
+    <span class="sep">/</span>
+    <span class="mode" id="nav-board">ZX279133</span>
+    <span class="live" id="nav-live"><i></i><span id="nav-live-text">恢复模式</span></span>
+  </div>
+</div>
+
+<main>
+  <section class="hero">
+    <p class="eyebrow">Recovery</p>
+    <h1 id="hero-title">让设备回到可用状态。</h1>
+    <p class="lede">固件损坏时，在这里重新刷写、导出备份，或从备份还原。恢复系统独立于正常固件运行。</p>
+    <div class="facts">
+      <span class="fact">板卡 <b id="f-board">—</b></span>
+      <span class="fact">内核 <b id="f-kernel">—</b></span>
+      <span class="fact">内存 <b id="f-mem">—</b></span>
+      <span class="fact">已运行 <b id="f-uptime">—</b></span>
+    </div>
   </section>
 
-  <section class="cols">
+  <div class="segmented" role="tablist" aria-label="功能">
+    <span class="thumb" id="thumb"></span>
+    <button role="tab" data-tab="flash" aria-selected="true">刷写</button>
+    <button role="tab" data-tab="backup" aria-selected="false">备份</button>
+    <button role="tab" data-tab="restore" aria-selected="false">还原</button>
+    <button role="tab" data-tab="health" aria-selected="false">体检</button>
+  </div>
+
+  <!-- 刷写 -->
+  <section class="panel on" id="panel-flash" role="tabpanel">
     <div class="card">
-      <h2><span class="step">1</span>选择 sysupgrade 固件</h2>
-      <p class="hint">支持当前机型对应的 ZWRT <code>*-sysupgrade.bin</code>（最大 64 MiB）。上传后会自动计算 SHA-256。</p>
+      <h2>选择固件</h2>
+      <p>上传当前机型的 ZWRT <code>*-sysupgrade.bin</code>，最大 64 MiB。上传后会在设备上计算 SHA-256。</p>
       <label class="drop" id="drop">
         <input type="file" id="file" accept=".bin,.itb,application/octet-stream">
-        <strong>点击选择或拖拽固件到此</strong>
-        <span id="drop-sub">也可以直接拖入浏览器窗口</span>
+        <div class="ico">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        </div>
+        <strong>点击选择，或把文件拖到这里</strong>
+        <span>也可以直接拖入浏览器窗口</span>
       </label>
       <div class="bar" id="up-bar"><i id="up-bar-i"></i></div>
-      <div class="fileinfo" id="up-info">尚未选择文件</div>
+      <div class="fileline" id="fw-line" hidden>
+        <span class="check" id="fw-check">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg>
+        </span>
+        <span class="name" id="fw-name">固件</span>
+        <span class="meta" id="fw-meta">—</span>
+      </div>
     </div>
 
     <div class="card">
-      <h2><span class="step">2</span>校验并刷写</h2>
-      <p class="hint">恢复模式会以 <code>sysupgrade -n</code> 覆盖写入 kernel1 + UBI 并自动重启，适合系统损坏时救砖。</p>
-      <div class="warnbox">
-        刷写过程中请勿断电或拔网线。写入完成前设备会持续保持与当前页面的连接，完成后自动重启（约需 2–4 分钟）。
+      <h2>刷写</h2>
+      <p>恢复模式会用 <code>sysupgrade -n</code> 覆盖写入 kernel1 与 UBI，然后自动重启。适合系统无法启动时救砖。</p>
+      <div class="note">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v5"/><path d="M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+        <span>刷写过程中不要断电或拔网线。完成后设备会自动重启，约需 2–4 分钟。</span>
       </div>
-      <div class="row">
-        <button class="btn primary grow" id="btn-flash" disabled>开始刷写</button>
-        <button class="btn ghost" id="btn-reboot">重启设备</button>
+      <div class="row" style="margin-top:18px">
+        <button class="btn primary" id="btn-flash" disabled>开始刷写</button>
+        <button class="btn secondary" id="btn-reboot">重启设备</button>
+        <button class="btn link" id="btn-runcheck">运行体检</button>
       </div>
-      <div class="fileinfo" id="flash-info">等待上传固件…</div>
+    </div>
+  </section>
+
+  <!-- 备份 -->
+  <section class="panel" id="panel-backup" role="tabpanel">
+    <div class="card">
+      <h2>导出备份</h2>
+      <p>把设备当前状态的引导区打包下载。包内含 zxboot 引导分区、恢复槽镜像、分区表和逐文件校验值。</p>
+      <dl class="kv" style="margin-bottom:18px">
+        <dt>引导分区</dt><dd>2 MiB 原样（BTL + zxboot + env + 计数块）</dd>
+        <dt>恢复槽</dt><dd>按实际镜像长度裁剪，通常 10–20 MiB</dd>
+        <dt>校验</dt><dd>SHA-256（<span class="mono">SHA256SUMS</span>）+ 厂商头 CRC32</dd>
+        <dt>配置文件</dt><dd>需在正常系统中执行 <span class="mono">sg350h-backup</span> 才会包含</dd>
+      </dl>
+      <div class="bar" id="bk-bar"><i id="bk-bar-i"></i></div>
+      <div class="row" style="margin-top:6px">
+        <button class="btn primary" id="btn-backup">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/></svg>
+          导出备份
+        </button>
+        <span class="fact" id="bk-hint">约 12–22 MiB</span>
+      </div>
+      <div class="note info">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>
+        <span>恢复系统运行在内存里，读不到原系统的 overlay，所以配置备份只能在正常系统做。固件级备份不受影响。</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 还原 -->
+  <section class="panel" id="panel-restore" role="tabpanel">
+    <div class="card">
+      <h2>从备份还原</h2>
+      <p>先上传备份包做校验（不写任何东西），确认摘要后再执行写入。</p>
+      <label class="drop" id="drop-restore">
+        <input type="file" id="file-restore" accept=".gz,.tgz,application/gzip">
+        <div class="ico">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m7 11 5 5 5-5"/><path d="M4 18v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/></svg>
+        </div>
+        <strong>选择备份包（.tar.gz）</strong>
+        <span>上传后自动校验板卡、长度、CRC 与 SHA-256</span>
+      </label>
+      <ol class="steps">
+        <li><b>上传</b>备份包只在内存里解开，不写闪存</li>
+        <li><b>校验</b>板卡型号、文件长度、厂商头 CRC32、SHA-256</li>
+        <li><b>写入</b>确认摘要后才擦写，默认只动恢复槽</li>
+      </ol>
+      <div class="bar" id="rs-bar"><i id="rs-bar-i"></i></div>
+      <div id="rs-summary" hidden>
+        <div class="fileline">
+          <span class="check"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg></span>
+          <span class="name" id="rs-name">备份包</span>
+          <span class="meta" id="rs-meta">—</span>
+        </div>
+        <dl class="kv" style="margin-top:16px">
+          <dt>板卡</dt><dd id="rs-board">—</dd>
+          <dt>引导区</dt><dd id="rs-boot">—</dd>
+          <dt>恢复槽</dt><dd id="rs-rec">—</dd>
+          <dt>配置</dt><dd id="rs-cfg">—</dd>
+        </dl>
+        <label class="row" style="margin-top:18px;gap:10px;cursor:pointer">
+          <input type="checkbox" id="rs-with-boot">
+          <span style="font-size:13.5px">同时还原引导分区（含 zxboot 补丁，断电需串口恢复）</span>
+        </label>
+        <div class="row end" style="margin-top:18px">
+          <button class="btn secondary" id="btn-restore-cancel">取消</button>
+          <button class="btn danger" id="btn-restore">开始还原</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 体检 -->
+  <section class="panel" id="panel-health" role="tabpanel">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <h2 style="margin:0">设备体检</h2>
+        <button class="btn secondary" id="btn-recheck" style="padding:8px 16px;font-size:14px">重新体检</button>
+      </div>
+      <p>只读检查引导分区、补丁标记、引导计数与恢复槽，不会写入任何数据。</p>
+      <ul class="checks" id="checks">
+        <li><span class="dot ok">·</span><span class="t"><b>尚未体检</b><span>点击右上角开始</span></span></li>
+      </ul>
     </div>
   </section>
 
   <section class="card logcard">
     <div class="loghead">
-      <h2>刷写日志</h2>
+      <h2>运行日志</h2>
       <span class="badge" id="log-badge">空闲</span>
-      <span class="grow"></span>
-      <button class="btn ghost" id="btn-refresh" style="padding:6px 12px;font-size:13px;">刷新状态</button>
+      <span style="flex:1"></span>
+      <button class="btn link" id="btn-refresh" style="font-size:13px">刷新</button>
     </div>
-    <pre id="log">等待开始…</pre>
+    <pre id="log">等待操作…</pre>
   </section>
+</main>
 
-  <footer>
-    ZX279133 Recovery · 仅在恢复模式（initramfs）下提供 · 刷写完成后请访问 192.168.1.1
-  </footer>
-</div>
+<footer>
+  <p>ZX279133 Recovery · STAR SG350H / Skyworth SK-D840N</p>
+  <p>恢复环境仅在 initramfs 中启动，正常固件不会加载本页面。</p>
+</footer>
+
 <div class="toast" id="toast"></div>
+
+<div class="sheet-back" id="sheet-back">
+  <div class="sheet" role="dialog" aria-modal="true">
+    <h3 id="sheet-title">确认</h3>
+    <p id="sheet-text"></p>
+    <div class="row">
+      <button class="btn secondary" id="sheet-cancel">取消</button>
+      <button class="btn danger" id="sheet-ok">确认</button>
+    </div>
+  </div>
+</div>
 
 <script>
 (function () {
+  'use strict';
+
   var API = 'cgi-bin/recovery';
-  var state = { status: null, flashing: false, uploading: false, uploaded: null, logTimer: null, statusTimer: null, rebooting: false };
+  var S = {
+    status: null, tab: 'flash', poll: null, logPoll: null,
+    uploading: false, uploaded: null, flashing: false, restoring: false,
+    rebooting: false, verify: null, logKind: 'flash'
+  };
 
   function $(id) { return document.getElementById(id); }
+  function api(q) { return API + '?' + q + (q.indexOf('=') < 0 ? '' : ''); }
   function fmtBytes(n) {
-    if (!n && n !== 0) return '—';
+    n = Number(n) || 0;
     if (n < 1024) return n + ' B';
-    if (n < 1048576) return (n / 1024).toFixed(1) + ' KiB';
-    return (n / 1048576).toFixed(2) + ' MiB';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
   }
   function fmtUptime(s) {
     s = Number(s) || 0;
-    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-    if (h > 0) return h + ' 小时 ' + m + ' 分';
-    if (m > 0) return m + ' 分 ' + sec + ' 秒';
-    return sec + ' 秒';
+    var h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+    if (h) return h + ' 小时 ' + m + ' 分';
+    if (m) return m + ' 分钟';
+    return s + ' 秒';
   }
   function toast(msg, ms) {
     var t = $('toast');
     t.textContent = msg;
-    t.classList.add('show');
+    t.classList.add('on');
     clearTimeout(t._h);
-    t._h = setTimeout(function () { t.classList.remove('show'); }, ms || 2600);
+    t._h = setTimeout(function () { t.classList.remove('on'); }, ms || 2600);
+  }
+  function setLive(text, cls) {
+    var el = $('nav-live');
+    el.className = 'live' + (cls ? ' ' + cls : '');
+    $('nav-live-text').textContent = text;
   }
   function setBadge(text, cls) {
     var b = $('log-badge');
     b.textContent = text;
     b.className = 'badge' + (cls ? ' ' + cls : '');
   }
+  function confirmSheet(title, text, okText, cb) {
+    $('sheet-title').textContent = title;
+    $('sheet-text').textContent = text;
+    $('sheet-ok').textContent = okText || '确认';
+    $('sheet-back').classList.add('on');
+    function close() {
+      $('sheet-back').classList.remove('on');
+      $('sheet-ok').onclick = null;
+      $('sheet-cancel').onclick = null;
+    }
+    $('sheet-cancel').onclick = close;
+    $('sheet-ok').onclick = function () { close(); cb(); };
+  }
 
+  /* ---------------- tabs ---------------- */
+  function moveThumb() {
+    var btn = document.querySelector('.segmented button[aria-selected="true"]');
+    var thumb = $('thumb');
+    if (!btn || !thumb) return;
+    thumb.style.width = btn.offsetWidth + 'px';
+    thumb.style.transform = 'translateX(' + btn.offsetLeft + 'px)';
+  }
+  function switchTab(name) {
+    S.tab = name;
+    var btns = document.querySelectorAll('.segmented button');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].setAttribute('aria-selected', btns[i].dataset.tab === name ? 'true' : 'false');
+    }
+    var panels = document.querySelectorAll('.panel');
+    for (var j = 0; j < panels.length; j++) {
+      panels[j].classList.toggle('on', panels[j].id === 'panel-' + name);
+    }
+    moveThumb();
+    if (name === 'health' && !S.checked) runCheck();
+  }
+  document.querySelectorAll('.segmented button').forEach(function (b) {
+    b.addEventListener('click', function () { switchTab(b.dataset.tab); });
+  });
+  window.addEventListener('resize', moveThumb);
+
+  /* ---------------- status ---------------- */
   function refreshStatus() {
-    if (state.rebooting) return;
-    fetch(API + '?action=status', { cache: 'no-store' })
+    if (S.rebooting) return;
+    fetch(api('action=status'), { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (!j.ok) throw new Error(j.error || 'status failed');
-        state.status = j;
-        var boardNames = { 'star,sg350h': 'STAR SG350H', 'skyworth,sk-d840n': 'Skyworth SK-D840N' };
-        var boardLabel = boardNames[j.board] || j.board || 'ZX279133';
-        $('st-board').textContent = 'Web Recovery · ' + boardLabel + ' · ZX279133';
-        $('st-version').textContent = j.version || '—';
-        $('st-kernel').textContent = j.kernel || '—';
-        $('st-uptime').textContent = fmtUptime(j.uptime);
-        $('st-mem').textContent = fmtBytes(j.mem_avail_kb * 1024) + ' / ' + fmtBytes(j.mem_total_kb * 1024);
-        if (j.fw && j.fw.exists && !state.uploading && !state.flashing) {
-          $('st-fw').textContent = fmtBytes(j.fw.size) + ' · ' + (j.fw.sha256 || '').slice(0, 12) + '…';
-          if (!state.uploaded) {
-            state.uploaded = j.fw;
-            $('up-info').innerHTML = '已上传：<b>' + fmtBytes(j.fw.size) + '</b><br>SHA-256：<b>' + (j.fw.sha256 || '—') + '</b>';
-            $('flash-info').textContent = '固件已就绪，可以开始刷写。';
-            $('btn-flash').disabled = j.flashing;
-          }
-        } else if (!state.uploading) {
-          $('st-fw').textContent = (j.fw && j.fw.exists) ? (fmtBytes(j.fw.size) + ' · 上传/刷写中') : '未上传';
+        if (!j.ok) return;
+        S.status = j;
+        var name = j.board_name || j.board || 'ZX279133';
+        $('nav-board').textContent = name;
+        $('f-board').textContent = name;
+        $('f-kernel').textContent = j.kernel || '—';
+        $('f-mem').textContent = fmtBytes((j.mem_avail_kb || 0) * 1024) + ' / ' + fmtBytes((j.mem_total_kb || 0) * 1024);
+        $('f-uptime').textContent = fmtUptime(j.uptime);
+
+        if (j.fw && j.fw.exists && !S.uploading && !S.flashing) {
+          if (!S.uploaded) { S.uploaded = { size: j.fw.size, sha256: j.fw.sha256, name: '已上传固件' }; paintUploaded(); }
         }
-        if (j.flashing && !state.flashing) {
-          state.flashing = true;
-          setBadge('刷写中', 'run');
-          $('flash-info').textContent = '正在刷写，请勿断电…';
-          $('btn-flash').disabled = true;
-          $('btn-reboot').disabled = true;
-          startLogPolling();
-        } else if (!j.flashing && state.flashing) {
-          state.flashing = false;
-          stopLogPolling();
-          pollLogOnce();
+        if (j.flashing && !S.flashing) {
+          S.flashing = true; setBadge('刷写中', 'run'); setLive('刷写中', 'busy');
+          $('btn-flash').disabled = true; startLog('flash');
+        } else if (!j.flashing && S.flashing) {
+          S.flashing = false; stopLog();
         }
+        if (j.restoring && !S.restoring) {
+          S.restoring = true; setBadge('还原中', 'run'); setLive('还原中', 'busy');
+          $('btn-restore').disabled = true; startLog('restore');
+        } else if (!j.restoring && S.restoring) {
+          S.restoring = false; stopLog();
+        }
+        if (!j.flashing && !j.restoring && !S.rebooting) setLive('恢复模式', '');
       })
       .catch(function () {
-        if (state.flashing || state.rebooting) {
-          onDeviceRebooting();
-        }
+        if (S.flashing || S.restoring || S.rebooting) deviceGone();
       });
   }
 
-  function startLogPolling() {
-    stopLogPolling();
-    pollLogOnce();
-    state.logTimer = setInterval(pollLogOnce, 1000);
-  }
-  function stopLogPolling() {
-    if (state.logTimer) { clearInterval(state.logTimer); state.logTimer = null; }
-  }
-  function pollLogOnce() {
-    fetch(API + '?action=log', { cache: 'no-store' })
-      .then(function (r) { return r.text(); })
-      .then(function (txt) {
-        var pre = $('log');
-        var stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
-        pre.textContent = txt || '(empty)';
-        if (stick) pre.scrollTop = pre.scrollHeight;
-        if (/flash completed successfully|=== rebooting ===/.test(txt)) {
-          setBadge('已完成，正在重启', 'ok');
-          $('flash-info').textContent = '刷写完成，设备正在重启…';
-          onDeviceRebooting();
-        } else if (/ERROR:|exit code: [1-9]/.test(txt)) {
-          setBadge('失败', 'err');
-          $('flash-info').textContent = '刷写失败，请查看日志。';
-          state.flashing = false;
-          stopLogPolling();
-          $('btn-reboot').disabled = false;
-        } else if (txt && !/^\(no log/.test(txt)) {
-          setBadge('刷写中', 'run');
-        }
-      })
-      .catch(function () { /* device may be rebooting */ });
-  }
-  function onDeviceRebooting() {
-    if (state.rebooting) return;
-    state.rebooting = true;
-    stopLogPolling();
-    setBadge('重启中', 'run');
-    $('flash-info').textContent = '设备正在重启，请稍候…（约 1–3 分钟，正常启动后访问 192.168.1.1）';
-    toast('设备正在重启，页面会自动重试连接', 5000);
-    var tries = 0;
-    var t = setInterval(function () {
-      tries++;
-      fetch(API + '?action=status', { cache: 'no-store' })
-        .then(function (r) { return r.json(); })
-        .then(function (j) {
-          if (j && j.ok) {
-            clearInterval(t);
-            state.rebooting = false;
-            state.flashing = false;
-            setBadge('恢复模式在线', '');
-            toast('恢复模式已重新上线', 3000);
-            refreshStatus();
-          }
-        })
-        .catch(function () {
-          if (tries === 120) { clearInterval(t); state.rebooting = false; }
-        });
-    }, 3000);
+  /* ---------------- upload ---------------- */
+  function paintUploaded() {
+    if (!S.uploaded) return;
+    $('fw-line').hidden = false;
+    $('fw-name').textContent = S.uploaded.name || '固件';
+    $('fw-meta').textContent = fmtBytes(S.uploaded.size) + ' · ' + (S.uploaded.sha256 || '').slice(0, 10) + '…';
+    $('btn-flash').disabled = !!S.flashing;
   }
 
-  function handleFile(file) {
-    if (!file) return;
-    if (!/\.(bin|itb)$/i.test(file.name)) {
-      toast('请选择 .bin 或 .itb 固件文件');
-      return;
-    }
-    if (file.size > 64 * 1024 * 1024) {
-      toast('文件超过 64 MiB 上限');
-      return;
-    }
-    if (file.size === 0) { toast('文件为空'); return; }
-    uploadFile(file);
-  }
-
-  function uploadFile(file) {
+  function upload(file, kind, onDone, onProgress) {
     var xhr = new XMLHttpRequest();
-    var bar = $('up-bar'), barI = $('up-bar-i');
-    bar.classList.add('show');
-    barI.style.width = '0%';
-    state.uploading = true;
-    state.uploaded = null;
-    $('btn-flash').disabled = true;
-    $('flash-info').textContent = '正在上传…';
-    $('up-info').innerHTML = '正在上传：<b>' + file.name + '</b>（' + fmtBytes(file.size) + '）';
-    xhr.open('POST', API + '?action=upload', true);
+    xhr.open('POST', api('action=upload&kind=' + kind), true);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = function (e) {
-      if (e.lengthComputable) {
-        var pct = Math.min(100, Math.round(e.loaded / e.total * 100));
-        barI.style.width = pct + '%';
-        $('up-info').innerHTML = '正在上传：<b>' + file.name + '</b>（' + pct + '%）';
-      }
+      if (e.lengthComputable && onProgress) onProgress(Math.round(e.loaded / e.total * 100), e.loaded, e.total);
     };
     xhr.onload = function () {
       var j = null;
       try { j = JSON.parse(xhr.responseText); } catch (e) {}
-      state.uploading = false;
-      if (xhr.status === 200 && j && j.ok) {
-        barI.style.width = '100%';
-        state.uploaded = { size: j.size, sha256: j.sha256, name: file.name };
-        $('up-info').innerHTML = '上传完成：<b>' + file.name + '</b><br>大小：<b>' + fmtBytes(j.size) + '</b><br>SHA-256：<b>' + j.sha256 + '</b>';
-        $('flash-info').textContent = '固件已上传并计算校验值，可以开始刷写。';
-        $('btn-flash').disabled = !!state.flashing;
-        setBadge('就绪', '');
-        toast('固件上传成功');
-      } else {
-        var msg = (j && j.error) || ('HTTP ' + xhr.status);
-        $('up-info').textContent = '上传失败：' + msg;
-        $('flash-info').textContent = '请重新上传固件。';
-        toast('上传失败：' + msg, 4000);
+      if (xhr.status === 200 && j && j.ok) onDone(null, j);
+      else onDone(new Error((j && j.error) || ('HTTP ' + xhr.status)));
+    };
+    xhr.onerror = function () { onDone(new Error('连接中断')); };
+    xhr.send(file);
+  }
+
+  function handleFirmware(file) {
+    if (!file) return;
+    if (!/\.(bin|itb)$/i.test(file.name)) return toast('请选择 .bin 或 .itb 固件');
+    if (file.size > 64 * 1024 * 1024) return toast('超过 64 MiB 上限');
+    if (!file.size) return toast('文件为空');
+    S.uploading = true;
+    $('btn-flash').disabled = true;
+    $('up-bar').classList.add('on');
+    $('up-bar-i').style.width = '0%';
+    $('fw-line').hidden = true;
+    upload(file, 'sysupgrade', function (err, j) {
+      S.uploading = false;
+      if (err) {
+        toast('上传失败：' + err.message, 4000);
+        $('up-bar').classList.remove('on');
+        return;
       }
-      setTimeout(function () { bar.classList.remove('show'); }, 1400);
+      $('up-bar-i').style.width = '100%';
+      S.uploaded = { name: file.name, size: j.size, sha256: j.sha256 };
+      paintUploaded();
+      setBadge('固件就绪', '');
+      toast('固件已上传并通过校验');
+      setTimeout(function () { $('up-bar').classList.remove('on'); }, 500);
+    }, function (pct) {
+      $('up-bar-i').style.width = pct + '%';
+    });
+  }
+
+  /* ---------------- flash ---------------- */
+  function doFlash() {
+    if (!S.uploaded) return toast('请先上传固件');
+    if (S.flashing || S.rebooting) return;
+    confirmSheet('开始刷写？',
+      '将写入 kernel1 与 UBI，并自动重启。刷写期间请勿断电。',
+      '开始刷写', function () {
+        $('btn-flash').disabled = true;
+        $('btn-reboot').disabled = true;
+        S.flashing = true;
+        setBadge('准备刷写', 'run');
+        setLive('刷写中', 'busy');
+        $('log').textContent = '';
+        fetch(api('action=flash'), { method: 'POST', cache: 'no-store' })
+          .then(function (r) { return r.json(); })
+          .then(function (j) {
+            if (!j.ok) throw new Error(j.error || '无法启动');
+            startLog('flash');
+          })
+          .catch(function (e) {
+            S.flashing = false;
+            $('btn-flash').disabled = false;
+            $('btn-reboot').disabled = false;
+            setBadge('失败', 'err');
+            setLive('恢复模式', '');
+            toast('启动刷写失败：' + e.message, 4000);
+          });
+      });
+  }
+
+  /* ---------------- log ---------------- */
+  function startLog(kind) {
+    S.logKind = kind;
+    stopLog();
+    pollLog();
+    S.logPoll = setInterval(pollLog, 1000);
+  }
+  function stopLog() {
+    if (S.logPoll) { clearInterval(S.logPoll); S.logPoll = null; }
+  }
+  function pollLog() {
+    fetch(api('action=log&kind=' + S.logKind), { cache: 'no-store' })
+      .then(function (r) { return r.text(); })
+      .then(function (txt) {
+        var pre = $('log');
+        var stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
+        pre.textContent = txt || '(空)';
+        if (stick) pre.scrollTop = pre.scrollHeight;
+
+        if (/flash completed successfully|restore completed successfully|=== rebooting ===/.test(txt)) {
+          setBadge('完成，正在重启', 'ok');
+          deviceGone();
+        } else if (/ERROR:|exit code: [1-9]/.test(txt)) {
+          setBadge('失败', 'err');
+          setLive('恢复模式', '');
+          S.flashing = false;
+          S.restoring = false;
+          stopLog();
+          $('btn-reboot').disabled = false;
+          $('btn-flash').disabled = !S.uploaded;
+          $('btn-restore').disabled = false;
+        } else if (txt && !/^\(no log/.test(txt)) {
+          setBadge(S.logKind === 'restore' ? '还原中' : '刷写中', 'run');
+        }
+      })
+      .catch(function () { /* rebooting */ });
+  }
+
+  function deviceGone() {
+    if (S.rebooting) return;
+    S.rebooting = true;
+    stopLog();
+    setLive('重启中', 'busy');
+    setBadge('重启中', 'run');
+    toast('设备正在重启，页面会自动重连', 5000);
+    var n = 0;
+    var t = setInterval(function () {
+      n++;
+      fetch(api('action=status'), { cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (j && j.ok) {
+            clearInterval(t);
+            S.rebooting = false;
+            S.flashing = false;
+            S.restoring = false;
+            setLive('恢复模式', '');
+            setBadge('在线', '');
+            toast('设备已重新上线');
+            refreshStatus();
+          }
+        })
+        .catch(function () { if (n >= 100) { clearInterval(t); S.rebooting = false; } });
+    }, 3000);
+  }
+
+  /* ---------------- backup ---------------- */
+  function doBackup() {
+    if (S.flashing || S.restoring) return toast('有任务正在进行');
+    var btn = $('btn-backup');
+    btn.disabled = true;
+    $('bk-bar').classList.add('on');
+    $('bk-bar-i').style.width = '12%';
+    setBadge('打包中', 'run');
+    var slide = setInterval(function () {
+      var w = parseFloat($('bk-bar-i').style.width) || 12;
+      if (w < 90) $('bk-bar-i').style.width = (w + 3) + '%';
+    }, 350);
+
+    fetch(api('action=backup'), { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        var cd = r.headers.get('Content-Disposition') || '';
+        var m = /filename="([^"]+)"/.exec(cd);
+        return r.blob().then(function (b) { return { blob: b, name: m ? m[1] : 'backup.tar.gz' }; });
+      })
+      .then(function (o) {
+        clearInterval(slide);
+        $('bk-bar-i').style.width = '100%';
+        var url = URL.createObjectURL(o.blob);
+        var a = document.createElement('a');
+        a.href = url; a.download = o.name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+        setBadge('备份已导出', 'ok');
+        toast('备份已下载：' + fmtBytes(o.blob.size), 3200);
+      })
+      .catch(function (e) {
+        clearInterval(slide);
+        setBadge('备份失败', 'err');
+        toast('备份失败：' + e.message, 4000);
+      })
+      .then(function () {
+        btn.disabled = false;
+        setTimeout(function () { $('bk-bar').classList.remove('on'); $('bk-bar-i').style.width = '0'; }, 900);
+      });
+  }
+
+  /* ---------------- restore ---------------- */
+  function handleRestorePkg(file) {
+    if (!file) return;
+    if (S.flashing || S.restoring) return toast('有任务正在进行');
+    if (!/\.(gz|tgz)$/i.test(file.name)) return toast('请选择 .tar.gz 备份包');
+    if (file.size > 64 * 1024 * 1024) return toast('超过 64 MiB 上限');
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', api('action=restore&stage=verify'), true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    $('rs-bar').classList.add('on');
+    $('rs-bar-i').style.width = '0%';
+    $('rs-summary').hidden = true;
+    $('btn-restore').disabled = true;
+    setBadge('校验备份', 'run');
+    xhr.upload.onprogress = function (e) {
+      if (e.lengthComputable) $('rs-bar-i').style.width = Math.round(e.loaded / e.total * 100) + '%';
+    };
+    xhr.onload = function () {
+      var j = null;
+      try { j = JSON.parse(xhr.responseText); } catch (e) {}
+      setTimeout(function () { $('rs-bar').classList.remove('on'); }, 600);
+      if (!(xhr.status === 200 && j && j.ok)) {
+        setBadge('校验失败', 'err');
+        toast('备份包校验失败：' + ((j && j.error) || '未知错误'), 4500);
+        return;
+      }
+      S.verify = j;
+      S.verify.name = file.name;
+      $('rs-summary').hidden = false;
+      $('rs-name').textContent = file.name;
+      $('rs-meta').textContent = '校验通过 · ' + (j.token || '').slice(0, 10) + '…';
+      $('rs-board').textContent = j.board_name || j.board;
+      $('rs-boot').textContent = j.boot.version
+        ? (j.boot.patched ? '已打补丁 · ' : '原厂引导 · ') + j.boot.version
+        : '不含';
+      $('rs-rec').textContent = j.recovery.size_human || fmtBytes(j.recovery.size);
+      $('rs-cfg').textContent = j.config ? '包含（需在正常系统应用）' : '未包含';
+      var cb = $('rs-with-boot');
+      cb.checked = false;
+      cb.disabled = !j.with_boot_allowed;
+      $('btn-restore').disabled = false;
+      setBadge('备份包就绪', '');
+      toast('备份包校验通过');
     };
     xhr.onerror = function () {
-      state.uploading = false;
-      $('up-info').textContent = '上传失败：网络连接中断';
-      $('flash-info').textContent = '请重新上传固件。';
-      setTimeout(function () { bar.classList.remove('show'); }, 1400);
+      setBadge('校验失败', 'err');
       toast('上传失败：连接中断', 4000);
     };
     xhr.send(file);
   }
 
-  function doFlash() {
-    if (state.uploading) { toast('固件仍在上传，请稍候'); return; }
-    if (!state.uploaded) { toast('请先上传固件'); return; }
-    if (state.flashing || state.rebooting) return;
-    var name = state.uploaded.name || '已上传固件';
-    if (!window.confirm('确认开始刷写？\n\n镜像：' + name + '\n大小：' + fmtBytes(state.uploaded.size) + '\n\n刷写期间请勿断电、勿关闭页面。')) return;
-    $('btn-flash').disabled = true;
-    $('btn-reboot').disabled = true;
-    state.flashing = true;
-    setBadge('准备刷写', 'run');
-    $('flash-info').textContent = '正在启动刷写…';
-    $('log').textContent = '';
-    fetch(API + '?action=flash', { method: 'POST', cache: 'no-store' })
+  function doRestore() {
+    if (!S.verify) return;
+    var withBoot = $('rs-with-boot').checked;
+    var text = withBoot
+      ? '将重写恢复槽与引导分区（含 zxboot 补丁）。写入引导分区时断电需要串口恢复，确定继续？'
+      : '将重写恢复槽。写入期间请勿断电，确定继续？';
+    confirmSheet('开始还原？', text, '开始还原', function () {
+      $('btn-restore').disabled = true;
+      S.restoring = true;
+      $('log').textContent = '';
+      setBadge('还原中', 'run');
+      setLive('还原中', 'busy');
+      fetch(api('action=restore&stage=apply&token=' + encodeURIComponent(S.verify.token) +
+                '&allow_boot=' + (withBoot ? 1 : 0)), { method: 'POST', cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+          if (!j.ok) throw new Error(j.error || '无法开始');
+          startLog('restore');
+        })
+        .catch(function (e) {
+          S.restoring = false;
+          $('btn-restore').disabled = false;
+          setBadge('失败', 'err');
+          setLive('恢复模式', '');
+          toast('无法开始还原：' + e.message, 4000);
+        });
+    });
+  }
+
+  /* ---------------- health ---------------- */
+  function runCheck() {
+    S.checked = true;
+    var list = $('checks');
+    setBadge('体检中', 'run');
+    fetch(api('action=check'), { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (!j.ok) {
-          state.flashing = false;
-          $('btn-flash').disabled = false;
-          $('btn-reboot').disabled = false;
-          setBadge('失败', 'err');
-          $('flash-info').textContent = '启动刷写失败：' + (j.error || 'unknown');
-          toast('启动刷写失败：' + (j.error || 'unknown'), 4000);
-          return;
-        }
-        startLogPolling();
+        if (!j.checks) throw new Error('no data');
+        var html = '';
+        var LABELS = {
+          'boot-partition': '引导分区',
+          'boot-magic': 'BootROM 标识',
+          'boot-version': 'zxboot 版本',
+          'boot-cave': '注入区完整性',
+          'boot-hooks': '补丁分支',
+          'bootmeta': '引导计数块',
+          'recovery-slot': '恢复槽镜像',
+          'recovery-header': '恢复槽厂商标头'
+        };
+        j.checks.forEach(function (c) {
+          html += '<li><span class="dot ' + (c.ok ? 'ok' : 'bad') + '">' +
+            (c.ok
+              ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5L20 6"/></svg>'
+              : '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>') +
+            '</span><span class="t"><b>' + esc(LABELS[c.name] || c.name) + '</b><span>' + esc(c.detail) + '</span></span></li>';
+        });
+        list.innerHTML = html;
+        setBadge(j.ok ? '体检通过' : '体检异常', j.ok ? 'ok' : 'err');
+        toast(j.ok ? '体检通过' : '体检发现问题，请查看列表', 3000);
       })
       .catch(function (e) {
-        state.flashing = false;
-        $('btn-flash').disabled = false;
-        $('btn-reboot').disabled = false;
-        setBadge('失败', 'err');
-        $('flash-info').textContent = '启动刷写失败：无法连接恢复服务';
+        setBadge('体检失败', 'err');
+        toast('体检失败：' + e.message, 4000);
       });
   }
-
-  function doReboot() {
-    if (!window.confirm('确认立即重启设备？')) return;
-    fetch(API + '?action=reboot', { method: 'POST', cache: 'no-store' })
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        if (!j.ok) { toast(j.error || '重启失败', 3500); return; }
-        state.rebooting = true;
-        onDeviceRebooting();
-      })
-      .catch(function () { toast('无法连接恢复服务', 3500); });
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
   }
 
-  // Wire up events (the <label> natively opens the file picker on click)
-  $('file').addEventListener('change', function (e) { handleFile(e.target.files[0]); e.target.value = ''; });
+  /* ---------------- wiring ---------------- */
+  $('file').addEventListener('change', function (e) {
+    handleFirmware(e.target.files[0]);
+    e.target.value = '';
+  });
   ['dragenter', 'dragover'].forEach(function (ev) {
-    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.add('over'); });
+    document.addEventListener(ev, function (e) {
+      if (S.tab === 'flash') { e.preventDefault(); $('drop').classList.add('over'); }
+    });
   });
   ['dragleave', 'drop'].forEach(function (ev) {
-    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.remove('over'); });
+    document.addEventListener(ev, function (e) {
+      e.preventDefault();
+      $('drop').classList.remove('over');
+    });
   });
   document.addEventListener('drop', function (e) {
     var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f) handleFile(f);
+    if (!f) return;
+    if (S.tab === 'flash') handleFirmware(f);
+    else if (S.tab === 'restore') handleRestorePkg(f);
+  });
+  $('file-restore').addEventListener('change', function (e) {
+    handleRestorePkg(e.target.files[0]);
+    e.target.value = '';
   });
   $('btn-flash').addEventListener('click', doFlash);
-  $('btn-reboot').addEventListener('click', doReboot);
-  $('btn-refresh').addEventListener('click', function () { refreshStatus(); if (state.flashing) pollLogOnce(); });
+  $('btn-reboot').addEventListener('click', function () {
+    confirmSheet('重启设备？', '设备将从恢复模式重启，约 1–3 分钟。', '重启', function () {
+      fetch(api('action=reboot'), { method: 'POST', cache: 'no-store' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) { if (j.ok) deviceGone(); else toast(j.error || '重启失败'); })
+        .catch(function () { toast('无法连接恢复服务'); });
+    });
+  });
+  $('btn-runcheck').addEventListener('click', function () { switchTab('health'); runCheck(); });
+  $('btn-recheck').addEventListener('click', runCheck);
+  $('btn-backup').addEventListener('click', doBackup);
+  $('btn-restore').addEventListener('click', doRestore);
+  $('btn-restore-cancel').addEventListener('click', function () {
+    S.verify = null;
+    $('rs-summary').hidden = true;
+    setBadge('空闲', '');
+  });
+  $('btn-refresh').addEventListener('click', function () {
+    refreshStatus();
+    if (S.flashing || S.restoring) pollLog();
+  });
 
-  // Boot
+  moveThumb();
   refreshStatus();
-  state.statusTimer = setInterval(refreshStatus, 2000);
+  S.poll = setInterval(refreshStatus, 2000);
 })();
 </script>
 </body>

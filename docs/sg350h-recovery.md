@@ -291,28 +291,71 @@ compose ...                             阶段一旧组合命令（保留；bloc
 
 ```
 target/linux/zte/zx279133/base-files/
-├── etc/init.d/sg350h-recovery                      # START=99；仅 SG350H initramfs 进入恢复 Web
+├── etc/init.d/sg350h-recovery                      # START=99；仅两板卡 initramfs 进入恢复 Web
 ├── etc/init.d/sg350h-boot-ok                       # START=99；正常启动 30 s 后清 bootmeta tries
+├── usr/sbin/
+│   ├── recovery-request                             # 正常系统一键请求进恢复（置 flags bit1 后重启）
+│   └── sg350h-backup                                # 正常系统备份（含配置 overlay）
 ├── usr/share/sg350h-recovery/
-│   ├── common.sh                                    # 板卡/initramfs 判定 + sg350h_bootmeta_clear()
+│   ├── common.sh                                    # 板卡/MTD/bootmeta/槽解析/CRC/JSON 共用函数
+│   ├── crc32.awk                                    # 纯 awk CRC32（busybox awk 无位运算）
+│   ├── bootmeta.awk                                 # bootmeta 解析 → BM_* 变量
 │   ├── enter.sh                                     # LAN/DHCP/uhttpd
 │   ├── flash.sh                                     # sysupgrade -n + 清 bootmeta + reboot
-│   ├── install.sh                                   # 阶段二安装/迁移脚本
-│   └── bootmeta-clear.bin                           # 2048 B 清零 bootmeta 页
+│   ├── check.sh                                     # 只读体检，--json 输出
+│   ├── backup.sh                                    # 备份打包（boot + 恢复槽 + 可选配置）
+│   ├── restore.sh                                   # 包校验 / 还原（恢复槽，可选 boot）
+│   ├── install.sh                                   # 阶段二安装/迁移（--check 走 check.sh）
+│   ├── bootmeta-clear.bin                           # 2048 B 清零 bootmeta 页
+│   └── bootmeta-request.bin                         # 2048 B flags=RECOVERY_REQUEST 页
 └── www/recovery/
-    ├── index.html                                   # 恢复 Web 页面
-    └── cgi-bin/recovery                             # CGI status/upload/flash/log/reboot
+    ├── index.html                                   # 恢复 Web 页面（Apple 风格，深浅色自适应）
+    └── cgi-bin/recovery                             # CGI status/check/upload/flash/backup/restore/log/reboot
 ```
 
-### 4.1 Web / CGI 接口（阶段一已实现，未改动）
+### 4.1 Web / CGI 接口
 
 | 方法 | URL | 说明 |
 |---|---|---|
-| GET | `/cgi-bin/recovery?action=status` | JSON：版本、内核、内存、uptime、上传大小/SHA-256、是否刷写中 |
-| POST | `/cgi-bin/recovery?action=upload` | 原始二进制 body（Content-Length 必须），≤64 MiB；可选 `X-SG350H-SHA256` |
-| POST | `/cgi-bin/recovery?action=flash` | 启动后台 `flash.sh`，立即返回 |
-| GET | `/cgi-bin/recovery?action=log` | 最近 200 行刷写日志 |
-| POST | `/cgi-bin/recovery?action=reboot` | 刷写中拒绝；延迟 1s 重启 |
+| GET | `?action=status` | JSON：板卡、版本、内核、内存、uptime、上传区、`restore_pkg`、`flashing`/`restoring` |
+| GET | `?action=check` | 只读体检 JSON（`check.sh --json`）：引导区、补丁标记、bootmeta、恢复槽、逐项 `checks[]` |
+| POST | `?action=upload&kind=sysupgrade` | 固件原始 body（Content-Length 必须），≤64 MiB，返回 size/sha256 |
+| POST | `?action=upload&kind=recovery` | 同上，上传恢复槽镜像，存到 `/tmp/sg350h-recovery/recovery.img` 供 `install.sh --recovery` 使用（页面不直接写槽） |
+| POST | `?action=flash` | 启动后台 `flash.sh`（`sysupgrade -n`），互斥于还原 |
+| POST | `?action=restore&stage=verify` | 上传备份包，解包校验（板卡/长度/CRC/SHA-256），返回摘要与 `token`（=包 sha256） |
+| POST | `?action=restore&stage=apply&token=…&allow_boot=1` | 后台 `restore.sh --apply`；`allow_boot=1` 仅 initramfs 生效，且需显式勾选 |
+| GET | `?action=backup` | 即时打包并以 `application/gzip` 流式下载 |
+| GET | `?action=log&kind=flash` / `kind=restore` | 最近日志；`kind` 缺省为 `flash` |
+| POST | `?action=reboot` | 刷写/还原中拒绝；延迟 1s 重启 |
+
+刷写与还原用 `flashing` / `restoring` 两个标记文件互斥，页面同一时间只允许一个写操作。
+
+### 4.2 备份包格式（`sg350h-backup-<board>-<UTC>.tar.gz`）
+
+```
+sg350h-backup-sg350h-20261224-101500/
+├── board            # 板卡 id（sg350h / sk-d840n）
+├── mtd.txt          # 备份来源机器的 /proc/mtd
+├── boot.bin         # 2 MiB 原样 boot 分区（BTL + 补丁 zxboot + env + bootmeta）
+├── recovery.bin     # 恢复槽，按厂商头 0x68 的实际长度裁剪、2048 B 对齐
+├── config.tar.gz    # 可选：sysupgrade -b 配置包（仅正常系统能取到 overlay）
+├── SHA256SUMS       # sha256sum -c 兼容
+└── manifest.json    # 格式版本、板卡、时间、内核、模式、各文件大小/sha256
+```
+
+`restore.sh --verify` 只读校验，`--apply` 默认只重写恢复槽；`--with-boot` 才写 boot 块 1–15
+（**块 0 永不写**，BTL/BootROM 头保持原样），且必须从 initramfs 执行。写入后读回比对并清 bootmeta。
+
+### 4.3 正常系统侧命令
+
+| 命令 | 作用 |
+|---|---|
+| `recovery-request` | 置 bootmeta `flags` bit1 并重启，下次启动直接进恢复 Web（断电也不丢） |
+| `recovery-request --no-reboot` | 只置标志，稍后自行重启 |
+| `recovery-request --cancel` | 清掉挂起的请求 |
+| `recovery-request --status` | 打印 bootmeta（tries/flags/CRC）与恢复槽状态 |
+| `sg350h-backup [-o DIR] [--no-config]` | 生成备份包（默认含配置），stdout 只输出包路径 |
+| `install.sh --check [--json]` | 只读体检（等价 `check.sh`） |
 
 ---
 
@@ -364,6 +407,25 @@ target/linux/zte/zx279133/base-files/
   坏块时写入被跳过并继续启动。
 - **UBI 首次迁移**：必须按 2.1 从 RAM initramfs 执行；直接旧→新 sysupgrade 会导致新内核挂载 UBI 失败。
   迁移前备份配置；恢复槽写入会覆盖原 `ubiconcat0` 中的旧 UBI 数据。
-- **恢复槽更新**：当前只通过 `install.sh` 手工/串口环境更新，Web 页面尚无「更新恢复槽」入口。
+- **恢复槽更新**：页面可上传恢复槽镜像并保存到 `/tmp`，但写入仍由 `install.sh --recovery` 执行；
+  恢复槽写入失败不会影响正常系统（kernel1 + UBI 独立），但会让「坏 kernel1 自动回退」失效。
 - **Web 安全**：恢复页面无登录，仅监听 LAN；恢复模式下只使用 lan1/lan2（fallback 桥接 1–4）。
 - **安全启动/断电**：刷新 boot 块 1/3/6 时断电需 BTL 串口恢复；先确保用户允许并备好串口工具。
+
+### 7.1 恢复槽 A/B 双份：结论与过渡方案
+
+参考 `fxfall/zwrt-uboot` 的双槽设计做过评估，结论是**当前不做**：
+
+- 原厂厂商头（`0x1e0` 字节）里只有一个槽起点字段，zxboot 的切槽逻辑按固定地址选槽；
+  要做 A/B 必须改 bootargs/槽指针表（`[x29+0x90+w20*8]` 指向 RAM 中另一份头），属于反汇编级改造，
+  风险和验证成本都远超「救砖」目标。
+- 现有结构已经能覆盖「固件坏了还能进页面」：正常槽（kernel1 + UBI）与恢复槽（recovery 32 MiB）
+  物理独立，恢复槽写坏了仍可用 `install.sh --recovery` 从 TFTP initramfs 重写。
+- 过渡方案：`sg350h-backup` 定期导出 `recovery.bin` + `boot.bin`；固件升级/改分区前先备份，
+  出问题在恢复页「还原」一键写回，或从 initramfs 跑 `restore.sh --apply`。
+
+### 7.2 patches/ 快照说明
+
+`patches/` 是相对 ZWRT `next`（`58d2e9de`）的**历史快照**，尚未包含本轮 Web 恢复页、
+`check/backup/restore`、`recovery-request`、`sg350h-backup` 的改动。构建前需要从
+`target/linux/zte/zx279133/base-files/` 重新生成（在 ZWRT 工作树里覆盖对应目录后 `git format-patch`）。

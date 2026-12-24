@@ -1,16 +1,30 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # ZX279133 Web recovery CGI backend (SG350H / SK-D840N).
-#   GET  /cgi-bin/recovery?action=status
-#   POST /cgi-bin/recovery?action=upload   (raw body = sysupgrade image)
-#   POST /cgi-bin/recovery?action=flash
-#   GET  /cgi-bin/recovery?action=log
-#   POST /cgi-bin/recovery?action=reboot
+#
+#   GET  action=status                     runtime + upload/flash/restore state
+#   GET  action=check                      read-only health audit (JSON)
+#   POST action=upload&kind=sysupgrade     raw body = sysupgrade image
+#   POST action=upload&kind=recovery       raw body = recovery slot image
+#   POST action=flash                      sysupgrade -n the uploaded image
+#   GET  action=backup[&with_config=1]     stream a backup package (.tar.gz)
+#   POST action=restore&stage=verify       raw body = backup package, validate
+#   POST action=restore&stage=apply&token=<sha256>[&allow_boot=1]
+#   GET  action=log[&kind=flash|restore]   tail the running log
+#   POST action=reboot
 
 . /usr/share/sg350h-recovery/common.sh
 
 MAX_UPLOAD=67108864
+RECOVERY_DIR="$SG350H_RECOVERY_DIR"
 mkdir -p "$SG350H_RECOVERY_TMP"
+
+UPLOAD_SYSUPGRADE="$SG350H_RECOVERY_TMP/upload.bin"
+UPLOAD_RECOVERY="$SG350H_RECOVERY_TMP/recovery-upload.bin"
+RESTORE_PKG="$SG350H_RECOVERY_TMP/restore.tar.gz"
+RESTORE_LOG="$SG350H_RECOVERY_TMP/restore.log"
+RESTORE_MARK="$SG350H_RECOVERY_TMP/restoring"
+FLASH_MARK="$SG350H_RECOVERY_TMP/flashing"
 
 json_header() {
 	printf 'Status: 200 OK\r\n'
@@ -24,95 +38,192 @@ reply_json() {
 }
 
 fail() {
-	reply_json "{\"ok\":false,\"error\":\"$1\"}"
+	reply_json "{\"ok\":false,\"error\":\"$(sg350h_json_escape "$1")\"}"
 	exit 0
 }
 
-json_escape() {
-	printf '%s' "$1" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
-}
-
 action=''
+kind=''
+stage=''
+token=''
+allow_boot=0
+with_config=0
 for pair in $(printf '%s' "${QUERY_STRING:-}" | tr '&' ' '); do
 	case "$pair" in
 	action=*) action="${pair#action=}" ;;
+	kind=*) kind="${pair#kind=}" ;;
+	stage=*) stage="${pair#stage=}" ;;
+	token=*) token="${pair#token=}" ;;
+	allow_boot=*) allow_boot="${pair#allow_boot=}" ;;
+	with_config=*) with_config="${pair#with_config=}" ;;
 	esac
 done
 method="${REQUEST_METHOD:-GET}"
+
+read_upload() { # <dest> -> validates Content-Length and stores body
+	local dest="$1" len part got sha want
+
+	len="${CONTENT_LENGTH:-}"
+	case "$len" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$len" -gt 0 ] && [ "$len" -le "$MAX_UPLOAD" ] || return 1
+
+	part="$SG350H_RECOVERY_TMP/upload.part"
+	rm -f "$part" "$dest"
+	cat > "$part" || { rm -f "$part"; return 1; }
+	got="$(wc -c < "$part" | tr -d ' ')"
+	if [ "$got" != "$len" ]; then
+		rm -f "$part"
+		return 1
+	fi
+	sha="$(sha256sum "$part" | awk '{ print $1 }')"
+	want="${HTTP_X_SG350H_SHA256:-}"
+	if [ -n "$want" ] && [ "$want" != "$sha" ]; then
+		rm -f "$part"
+		return 1
+	fi
+	mv "$part" "$dest" || return 1
+	echo "$sha"
+	return 0
+}
 
 case "$action" in
 status)
 	board="$(tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | head -n1)"
 	kernel="$(uname -r)"
 	version="$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null | head -n1)"
-	version="$(json_escape "${version:-ZWRT}")"
+	version="$(sg350h_json_escape "${version:-ZWRT}")"
 	uptime_s="$(awk '{ print int($1) }' /proc/uptime 2>/dev/null)"
 	mem_total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null)"
 	mem_avail="$(awk '/^MemAvailable:/ { print $2 }' /proc/meminfo 2>/dev/null)"
-	flashing=false
-	[ -e "$SG350H_RECOVERY_TMP/flashing" ] && flashing=true
-	fw_exists=false
-	fw_size=0
-	fw_sha=""
-	if [ -s "$SG350H_RECOVERY_UPLOAD" ]; then
+	flashing=false; [ -e "$FLASH_MARK" ] && flashing=true
+	restoring=false; [ -e "$RESTORE_MARK" ] && restoring=true
+	fw_exists=false; fw_size=0; fw_sha=""
+	if [ -s "$UPLOAD_SYSUPGRADE" ]; then
 		fw_exists=true
-		fw_size="$(wc -c < "$SG350H_RECOVERY_UPLOAD" | tr -d ' ')"
+		fw_size="$(wc -c < "$UPLOAD_SYSUPGRADE" | tr -d ' ')"
 		fw_sha="$(cat "$SG350H_RECOVERY_TMP/upload.sha256" 2>/dev/null)"
 	fi
-	active=false
-	[ -e "$SG350H_RECOVERY_ACTIVE" ] && active=true
-	reply_json "{\"ok\":true,\"board\":\"$(json_escape "$board")\",\"kernel\":\"$(json_escape "$kernel")\",\"version\":\"$version\",\"mode\":\"recovery\",\"active\":$active,\"uptime\":${uptime_s:-0},\"mem_total_kb\":${mem_total:-0},\"mem_avail_kb\":${mem_avail:-0},\"fw\":{\"exists\":$fw_exists,\"size\":$fw_size,\"sha256\":\"$fw_sha\"},\"flashing\":$flashing,\"upload_limit\":$MAX_UPLOAD}"
+	rec_exists=false; rec_size=0
+	if [ -s "$UPLOAD_RECOVERY" ]; then
+		rec_exists=true
+		rec_size="$(wc -c < "$UPLOAD_RECOVERY" | tr -d ' ')"
+	fi
+	pkg_exists=false; pkg_size=0
+	if [ -s "$RESTORE_PKG" ]; then
+		pkg_exists=true
+		pkg_size="$(wc -c < "$RESTORE_PKG" | tr -d ' ')"
+	fi
+	reply_json "{\"ok\":true,\"board\":\"$(sg350h_json_escape "$board")\",\"board_id\":\"$(sg350h_board_id 2>/dev/null)\",\"board_name\":\"$(sg350h_json_escape "$(sg350h_board_name)")\",\"kernel\":\"$(sg350h_json_escape "$kernel")\",\"version\":\"$version\",\"mode\":\"recovery\",\"uptime\":${uptime_s:-0},\"mem_total_kb\":${mem_total:-0},\"mem_avail_kb\":${mem_avail:-0},\"fw\":{\"exists\":$fw_exists,\"size\":$fw_size,\"sha256\":\"$fw_sha\"},\"recovery_upload\":{\"exists\":$rec_exists,\"size\":$rec_size},\"restore_pkg\":{\"exists\":$pkg_exists,\"size\":$pkg_size},\"flashing\":$flashing,\"restoring\":$restoring,\"upload_limit\":$MAX_UPLOAD}"
+	;;
+
+check)
+	[ -x "$RECOVERY_DIR/check.sh" ] || fail "check helper missing"
+	json_header
+	"$RECOVERY_DIR/check.sh" --json
 	;;
 
 upload)
 	[ "$method" = "POST" ] || fail "upload requires POST"
-	[ ! -e "$SG350H_RECOVERY_TMP/flashing" ] || fail "flash already in progress"
-	len="${CONTENT_LENGTH:-}"
-	case "$len" in
-	''|*[!0-9]*) fail "missing or invalid Content-Length" ;;
+	[ ! -e "$FLASH_MARK" ] && [ ! -e "$RESTORE_MARK" ] || fail "operation already in progress"
+	case "${kind:-sysupgrade}" in
+	sysupgrade) dest="$UPLOAD_SYSUPGRADE" ;;
+	recovery) dest="$UPLOAD_RECOVERY" ;;
+	*) fail "unknown upload kind" ;;
 	esac
-	[ "$len" -gt 0 ] || fail "empty upload"
-	[ "$len" -le "$MAX_UPLOAD" ] || fail "image too large (limit $MAX_UPLOAD bytes)"
-
-	part="$SG350H_RECOVERY_TMP/upload.part"
-	rm -f "$part" "$SG350H_RECOVERY_UPLOAD" "$SG350H_RECOVERY_TMP/upload.sha256"
-	cat > "$part" || fail "failed to write upload"
-	got="$(wc -c < "$part" | tr -d ' ')"
-	if [ "$got" != "$len" ]; then
-		rm -f "$part"
-		fail "incomplete upload ($got/$len bytes)"
+	sha="$(read_upload "$dest")" || fail "upload failed (size limit $MAX_UPLOAD bytes or checksum mismatch)"
+	if [ "${kind:-sysupgrade}" = sysupgrade ]; then
+		echo "$sha" > "$SG350H_RECOVERY_TMP/upload.sha256"
 	fi
-	sha="$(sha256sum "$part" | awk '{ print $1 }')"
-	want="${HTTP_X_SG350H_SHA256:-}"
-	if [ -n "$want" ] && [ "$want" != "$sha" ]; then
-		rm -f "$part"
-		fail "sha256 mismatch (server: $sha)"
-	fi
-	mv "$part" "$SG350H_RECOVERY_UPLOAD"
-	echo "$sha" > "$SG350H_RECOVERY_TMP/upload.sha256"
-	reply_json "{\"ok\":true,\"size\":$got,\"sha256\":\"$sha\"}"
+	reply_json "{\"ok\":true,\"kind\":\"${kind:-sysupgrade}\",\"size\":$(wc -c < "$dest" | tr -d ' '),\"sha256\":\"$sha\"}"
 	;;
 
 flash)
 	[ "$method" = "POST" ] || fail "flash requires POST"
-	[ ! -e "$SG350H_RECOVERY_TMP/flashing" ] || fail "flash already in progress"
-	[ -s "$SG350H_RECOVERY_UPLOAD" ] || fail "no uploaded image; upload sysupgrade.bin first"
-	[ -x "$SG350H_RECOVERY_DIR/flash.sh" ] || fail "flash helper missing"
+	[ ! -e "$FLASH_MARK" ] || fail "flash already in progress"
+	[ ! -e "$RESTORE_MARK" ] || fail "restore in progress"
+	[ -s "$UPLOAD_SYSUPGRADE" ] || fail "no uploaded image; upload sysupgrade.bin first"
+	[ -x "$RECOVERY_DIR/flash.sh" ] || fail "flash helper missing"
 
 	: > "$SG350H_RECOVERY_LOG"
-	echo "$(cat "$SG350H_RECOVERY_TMP/upload.sha256" 2>/dev/null)" > "$SG350H_RECOVERY_TMP/flash.sha256"
-	touch "$SG350H_RECOVERY_TMP/flashing"
-	( /usr/share/sg350h-recovery/flash.sh "$SG350H_RECOVERY_UPLOAD" \
-		</dev/null >/dev/null 2>&1 ) &
+	cat "$SG350H_RECOVERY_TMP/upload.sha256" 2>/dev/null > "$SG350H_RECOVERY_TMP/flash.sha256"
+	touch "$FLASH_MARK"
+	( "$RECOVERY_DIR/flash.sh" "$UPLOAD_SYSUPGRADE" </dev/null >/dev/null 2>&1 ) &
 	reply_json '{"ok":true,"message":"flash started"}'
 	;;
 
+backup)
+	[ "$method" = "GET" ] || fail "backup requires GET"
+	[ ! -e "$FLASH_MARK" ] && [ ! -e "$RESTORE_MARK" ] || fail "operation in progress"
+	[ -x "$RECOVERY_DIR/backup.sh" ] || fail "backup helper missing"
+	args=""
+	[ "$with_config" = 1 ] && args="--with-config"
+	pkg="$("$RECOVERY_DIR/backup.sh" $args 2>"$SG350H_RECOVERY_TMP/backup.err")" || {
+		err="$(tail -n 3 "$SG350H_RECOVERY_TMP/backup.err" 2>/dev/null | tr '\n' ' ')"
+		fail "backup failed: ${err:-unknown}"
+	}
+	[ -s "$pkg" ] || fail "backup produced no file"
+	sz="$(wc -c < "$pkg" | tr -d ' ')"
+	name="$(basename "$pkg")"
+	printf 'Status: 200 OK\r\n'
+	printf 'Content-Type: application/gzip\r\n'
+	printf 'Content-Disposition: attachment; filename="%s"\r\n' "$name"
+	printf 'Content-Length: %s\r\n' "$sz"
+	printf 'Cache-Control: no-store\r\n\r\n'
+	cat "$pkg"
+	rm -f "$pkg"
+	;;
+
+restore)
+	case "$stage" in
+	verify)
+		[ "$method" = "POST" ] || fail "restore verify requires POST"
+		[ ! -e "$FLASH_MARK" ] && [ ! -e "$RESTORE_MARK" ] || fail "operation already in progress"
+		sha="$(read_upload "$RESTORE_PKG")" || fail "package upload failed (limit $MAX_UPLOAD bytes)"
+		out="$("$RECOVERY_DIR/restore.sh" --verify "$RESTORE_PKG" 2>"$SG350H_RECOVERY_TMP/restore.err")" || {
+			err="$(tail -n 1 "$SG350H_RECOVERY_TMP/restore.err" 2>/dev/null)"
+			fail "${err:-package verification failed}"
+		}
+		case "$out" in
+		\{*) printf 'Status: 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+		     printf '%s\n' "$out" | sed 's/}$/,"token":"'"$sha"'"}/' ;;
+		*) fail "package verification failed" ;;
+		esac
+		;;
+	apply)
+		[ "$method" = "POST" ] || fail "restore apply requires POST"
+		[ ! -e "$FLASH_MARK" ] && [ ! -e "$RESTORE_MARK" ] || fail "operation already in progress"
+		[ -s "$RESTORE_PKG" ] || fail "no verified package; verify first"
+		want="$(sha256sum "$RESTORE_PKG" | awk '{ print $1 }')"
+		[ -n "$token" ] && [ "$token" = "$want" ] || fail "package token mismatch; verify again"
+		[ "$allow_boot" = 1 ] && args="--with-boot" || args=""
+		if [ "$allow_boot" = 1 ] && ! sg350h_is_initramfs; then
+			fail "writing the boot partition requires recovery (initramfs) mode"
+		fi
+		: > "$RESTORE_LOG"
+		touch "$RESTORE_MARK"
+		( "$RECOVERY_DIR/restore.sh" --apply "$RESTORE_PKG" $args </dev/null >>"$RESTORE_LOG" 2>&1
+		  echo "exit code: $?" >>"$RESTORE_LOG"
+		  rm -f "$RESTORE_MARK" ) &
+		reply_json '{"ok":true,"message":"restore started"}'
+		;;
+	*)
+		fail "unknown restore stage"
+		;;
+	esac
+	;;
+
 log)
+	case "${kind:-flash}" in
+	restore) logfile="$RESTORE_LOG" ;;
+	*) logfile="$SG350H_RECOVERY_LOG" ;;
+	esac
 	printf 'Status: 200 OK\r\n'
 	printf 'Content-Type: text/plain; charset=utf-8\r\n'
 	printf 'Cache-Control: no-store\r\n\r\n'
-	if [ -f "$SG350H_RECOVERY_LOG" ]; then
-		tail -n 200 "$SG350H_RECOVERY_LOG"
+	if [ -f "$logfile" ]; then
+		tail -n 200 "$logfile"
 	else
 		echo "(no log yet)"
 	fi
@@ -120,7 +231,8 @@ log)
 
 reboot)
 	[ "$method" = "POST" ] || fail "reboot requires POST"
-	[ ! -e "$SG350H_RECOVERY_TMP/flashing" ] || fail "flash in progress; wait for it to finish"
+	[ ! -e "$FLASH_MARK" ] || fail "flash in progress; wait for it to finish"
+	[ ! -e "$RESTORE_MARK" ] || fail "restore in progress; wait for it to finish"
 	( sleep 1; reboot ) </dev/null >/dev/null 2>&1 &
 	reply_json '{"ok":true}'
 	;;

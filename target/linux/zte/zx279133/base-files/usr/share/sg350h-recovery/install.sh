@@ -37,6 +37,7 @@ UBI_TARGET=""
 usage() {
 	cat <<-'USAGE'
 	Usage: install.sh --recovery <recovery-slot.bin> [--boot <boot-patched-2m.bin>]
+	       install.sh --check          Read-only health report (no writes)
 
 	  --recovery FILE  Pure-FIT 32 MiB recovery slot image for the "recovery"
 	                   MTD partition.
@@ -47,6 +48,9 @@ usage() {
 	Run from a TFTP-booted initramfs for the first migration, then run:
 	  sysupgrade -n <sysupgrade.bin>
 	to create the reduced UBI (SG350H 179 MiB / SK-D840N 164 MiB) and reboot.
+
+	Before --boot, create a backup with sg350h-backup so the original boot
+	partition and recovery slot can be put back without a serial cable.
 	USAGE
 }
 
@@ -171,6 +175,14 @@ flash_boot_changed_blocks() {
 	sync
 }
 
+# --check is read-only and must work even when the installer's own board
+# detection would refuse (e.g. an unexpected DT compatible), so hand it off
+# before any write-capable setup runs.
+if [ "${1:-}" = "--check" ]; then
+	shift
+	exec "$SG350H_RECOVERY_DIR/check.sh" "$@"
+fi
+
 RECOVERY_IMG=""
 BOOT_IMG=""
 
@@ -209,6 +221,10 @@ if [ -n "$BOOT_IMG" ]; then
 fi
 
 BLOCKS_DISP="$(echo "$BOOT_BLOCKS" | tr ' ' '/')"
+if [ -n "$BOOT_IMG" ]; then
+	echo "hint: run 'sg350h-backup' first to save the current boot partition" >&2
+fi
+
 echo "=== $BOARD_LABEL stage-2 recovery installer ==="
 echo "mode: $(sg350h_is_initramfs && echo initramfs || echo normal-boot)"
 echo "recovery image: $RECOVERY_IMG"
